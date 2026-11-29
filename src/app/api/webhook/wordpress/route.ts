@@ -7,6 +7,14 @@ import { generateServerCardImage, generateServerCardFrameLayer } from '@/lib/ser
 import { generateServerVideoReel } from '@/lib/services/server-video-generator';
 import { sanitizePostMedia, offloadBase64Media } from '@/lib/utils/media-storage';
 import { cleanHeadlineText, decodeHtmlEntities } from '@/lib/utils/text-decoder';
+import {
+  extractHighlightKeywordsWithAI,
+  generateMultiPageVariationsWithAI,
+  mergeKnowledgeBase,
+  MultiPageVariationOutput,
+  optimizeYouTubeAndReelMetadataWithAI,
+  recordLearnedTitlesToKnowledgeBase,
+} from '@/lib/services/gemini-ai';
 import fs from 'fs';
 import path from 'path';
 
@@ -1014,7 +1022,85 @@ export async function POST(request: NextRequest) {
       let firstGeneratedReelUrl: string | undefined = undefined;
       const generatedCardsByTitle = new Map<string, string>();
       const generatedReelsByTitle = new Map<string, string>();
-      const isSingleTitleMode = !isMultiTitleActive || totalTitlesProvided <= 1;
+
+      // ── AI ENHANCEMENT (Per-User Gemini Key + Knowledge Base) ──
+      const userGeminiKey = (userSettings.geminiApiKey || '').trim();
+      const userGeminiModel = (userSettings.geminiModel || '').trim() || undefined;
+      const userKb = mergeKnowledgeBase(userSettings.aiKnowledgeBase);
+      const aiEnabledForJob = Boolean(userGeminiKey) && matchingRule?.aiEnabled !== false;
+      const aiAutoHighlight = aiEnabledForJob && userSettings.aiAutoHighlightEnabled !== false;
+      const aiMultiPageEnabled = aiEnabledForJob && userSettings.aiMultiPageRewriteEnabled !== false;
+      const aiPerPageUniqueImages = matchingRule?.aiPerPageUniqueImages !== false;
+
+      const aiVariationByPageId = new Map<string, MultiPageVariationOutput>();
+      const aiHighlightCache = new Map<string, string>();
+
+      if (aiEnabledForJob && (targetPages.length > 1 || aiMultiPageEnabled)) {
+        try {
+          const existingTitlesForPages = targetPages.map((pg, idx) => {
+            const matchedVar = availableTitleVariations.find(
+              (v) =>
+                v &&
+                ((v.pageId && (v.pageId === pg.id || v.pageId === pg.pageId)) ||
+                  (v.pageName && v.pageName.trim().toLowerCase() === pg.name.trim().toLowerCase()))
+            );
+            if (matchedVar?.title?.trim()) return matchedVar.title.trim();
+            if (idx < availableTitleVariations.length && availableTitleVariations[idx]?.title?.trim()) {
+              return availableTitleVariations[idx].title.trim();
+            }
+            return '';
+          });
+
+          const aiMulti = await generateMultiPageVariationsWithAI({
+            apiKey: userGeminiKey,
+            model: userGeminiModel,
+            baseTitle: mainTitle,
+            excerpt,
+            category: categories[0] || 'General',
+            pages: targetPages.map((pg) => ({
+              id: pg.id,
+              name: pg.name,
+              platform: pg.platform,
+              category: pg.category,
+            })),
+            knowledgeBase: userKb,
+            rulePromptOverride: matchingRule?.aiPromptOverride,
+            existingTitles: existingTitlesForPages,
+            rewriteTitles: enableMultiTitles && (targetPages.length > 1 || aiMultiPageEnabled),
+          });
+
+          for (const v of aiMulti.variations) {
+            aiVariationByPageId.set(v.pageId, v);
+            if (v.title && v.highlightPhrase) {
+              aiHighlightCache.set(v.title.trim().toLowerCase(), v.highlightPhrase);
+            }
+          }
+
+          if (userKb.autoLearnFromIncoming && userState.email) {
+            recordLearnedTitlesToKnowledgeBase(userState.email, [
+              { title: mainTitle, source: 'webhook', language: aiMulti.language, category: categories[0] },
+              ...aiMulti.variations.slice(0, 3).map((v) => ({
+                title: v.title,
+                source: 'webhook' as const,
+                language: aiMulti.language,
+                category: categories[0],
+              })),
+            ]).catch(() => {});
+          }
+        } catch (aiErr) {
+          console.warn('[WP Webhook] AI multi-page generation fallback to standard mode:', aiErr);
+        }
+      } else if (aiAutoHighlight) {
+        // Still record incoming headline into Knowledge Base
+        if (userKb.autoLearnFromIncoming && userState.email) {
+          recordLearnedTitlesToKnowledgeBase(userState.email, [
+            { title: mainTitle, source: 'webhook', category: categories[0] },
+          ]).catch(() => {});
+        }
+      }
+
+      const isSingleTitleMode =
+        aiVariationByPageId.size === 0 && (!isMultiTitleActive || totalTitlesProvided <= 1);
 
       // Loop through each target page and dispatch 1-to-1 according to selected format
       for (let i = 0; i < targetPages.length; i++) {
@@ -1023,10 +1109,23 @@ export async function POST(request: NextRequest) {
       // Resolve Title and Subtitle for this specific page
       let assignedTitle = mainTitle;
       let assignedSubtitle: string | undefined = undefined;
+      let assignedHighlight = '';
+      let aiCustomCaption: string | undefined = undefined;
+      let aiHashtagsLine = '';
       let hasCustomTitle = false;
       let isFallbackDefaultImage = false;
 
-      if (isSingleTitleMode) {
+      const aiVar = aiVariationByPageId.get(page.id);
+
+      if (aiVar) {
+        assignedTitle = enableMultiTitles ? aiVar.title : mainTitle;
+        assignedSubtitle = payload.subtitle || payload.main_subtitle || undefined;
+        assignedHighlight = aiVar.highlightPhrase || '';
+        aiCustomCaption = aiVar.caption || undefined;
+        aiHashtagsLine = aiVar.hashtags?.length ? aiVar.hashtags.join(' ') : '';
+        hasCustomTitle = true;
+        isFallbackDefaultImage = !aiPerPageUniqueImages && i > 0;
+      } else if (isSingleTitleMode) {
         // Single title mode or single title provided: all target pages share the exact same title & image!
         assignedTitle = mainTitle;
         assignedSubtitle = payload.subtitle || payload.main_subtitle || undefined;
@@ -1067,7 +1166,28 @@ export async function POST(request: NextRequest) {
         hasCustomTitle = true;
       }
 
-      // Format caption and comment according to automation rules
+      // Guarantee AI highlight phrase for image/reel cards when AI highlight is active
+      if (!assignedHighlight && aiAutoHighlight) {
+        const cacheKey = assignedTitle.trim().toLowerCase();
+        if (aiHighlightCache.has(cacheKey)) {
+          assignedHighlight = aiHighlightCache.get(cacheKey)!;
+        } else {
+          try {
+            const hlRes = await extractHighlightKeywordsWithAI({
+              apiKey: userGeminiKey,
+              model: userGeminiModel,
+              headline: assignedTitle,
+              knowledgeBase: userKb,
+            });
+            assignedHighlight = hlRes.highlightPhrase || '';
+            aiHighlightCache.set(cacheKey, assignedHighlight);
+          } catch (hlErr) {
+            console.warn('[WP Webhook] AI highlight extract notice:', hlErr);
+          }
+        }
+      }
+
+      // Format caption and comment according to automation rules (and AI per-page caption/hashtags if generated)
       const formatted = formatAutomationCaption({
         title: assignedTitle,
         subtitle: assignedSubtitle,
@@ -1080,14 +1200,47 @@ export async function POST(request: NextRequest) {
         commentTemplate: effectiveCommentTemplate,
       });
 
-      const message = formatted.caption;
+      let message = formatted.caption;
+      if (aiCustomCaption) {
+        const parts = [aiCustomCaption.trim()];
+        if (aiHashtagsLine) parts.push(aiHashtagsLine);
+        if (effectiveLinkPlacement === 'in_caption' && permalink) {
+          parts.push(`👉 पूरी खबर यहाँ पढ़ें: ${permalink}`);
+        }
+        message = parts.join('\n\n');
+      } else if (aiHashtagsLine) {
+        message = `${message}\n\n${aiHashtagsLine}`.trim();
+      }
       const commentText = formatted.commentText;
+
+      // For YouTube Shorts destinations inside WP automation, optimize title & tags when AI is enabled
+      if (page.platform === 'youtube' && aiEnabledForJob && dispatchFormat === 'ai_reel') {
+        try {
+          const ytOpt = await optimizeYouTubeAndReelMetadataWithAI({
+            apiKey: userGeminiKey,
+            model: userGeminiModel,
+            rawTitle: assignedTitle,
+            description: aiCustomCaption || excerpt,
+            contentContext: excerpt,
+            isShort: true,
+            platform: 'youtube',
+            customHashtags: aiHashtagsLine,
+            knowledgeBase: userKb,
+            rulePromptOverride: matchingRule?.aiPromptOverride,
+          });
+          assignedTitle = ytOpt.title;
+          if (!assignedHighlight && ytOpt.highlightPhrase) {
+            assignedHighlight = ytOpt.highlightPhrase;
+          }
+          message = ytOpt.fullCaption;
+        } catch {}
+      }
 
       let postTypeToSend: 'image' | 'link' | 'text' | 'video' = 'image';
       let mediaToSend: string = '';
       let linkToSend: string = '';
 
-      const titleKey = `${assignedTitle.trim().toLowerCase()}|${(assignedSubtitle || '').trim().toLowerCase()}`;
+      const titleKey = `${assignedTitle.trim().toLowerCase()}|${(assignedSubtitle || '').trim().toLowerCase()}|${assignedHighlight.trim().toLowerCase()}`;
 
       if (dispatchFormat === 'link_card') {
         postTypeToSend = 'link';
@@ -1117,6 +1270,7 @@ export async function POST(request: NextRequest) {
               generateServerCardImage({
                 headline: assignedTitle,
                 subtitle: assignedSubtitle,
+                highlightPhrase: assignedHighlight || undefined,
                 featuredImageUrl: imageUrl || undefined,
                 template: templateToUse,
                 category: categories[0] || 'News',
@@ -1126,6 +1280,7 @@ export async function POST(request: NextRequest) {
                 ? generateServerCardFrameLayer({
                     headline: assignedTitle,
                     subtitle: assignedSubtitle,
+                    highlightPhrase: assignedHighlight || undefined,
                     featuredImageUrl: imageUrl || undefined,
                     template: templateToUse,
                     category: categories[0] || 'News',
@@ -1188,6 +1343,7 @@ export async function POST(request: NextRequest) {
             const cardBase64 = await generateServerCardImage({
               headline: assignedTitle,
               subtitle: assignedSubtitle,
+              highlightPhrase: assignedHighlight || undefined,
               featuredImageUrl: imageUrl || undefined,
               template: templateToUse,
               category: categories[0] || 'News',
@@ -1206,6 +1362,7 @@ export async function POST(request: NextRequest) {
               const fallbackCard = await generateServerCardImage({
                 headline: assignedTitle,
                 subtitle: assignedSubtitle,
+                highlightPhrase: assignedHighlight || undefined,
                 featuredImageUrl: imageUrl || undefined,
                 template: {
                   id: 'tmpl_safe_fallback',

@@ -83,6 +83,8 @@ export default function YouTubeSyncPage() {
   const [includeDescription, setIncludeDescription] = useState(true);
   const [customHashtags, setCustomHashtags] = useState('#news #trending #viral');
   const [linkInComment, setLinkInComment] = useState(true);
+  const [aiOptimizeCaption, setAiOptimizeCaption] = useState(true);
+  const [aiPromptOverride, setAiPromptOverride] = useState('');
   const [maxVideosPerCheck, setMaxVideosPerCheck] = useState(1);
   const [isSaving, setIsSaving] = useState(false);
   const [saveSuccessMsg, setSaveSuccessMsg] = useState<string | null>(null);
@@ -176,6 +178,8 @@ export default function YouTubeSyncPage() {
     setIncludeDescription(true);
     setCustomHashtags('#news #trending #viral');
     setLinkInComment(true);
+    setAiOptimizeCaption(true);
+    setAiPromptOverride('');
     setMaxVideosPerCheck(1);
     setIsModalOpen(true);
   };
@@ -201,6 +205,8 @@ export default function YouTubeSyncPage() {
     setIncludeDescription(rule.includeDescription !== false);
     setCustomHashtags(rule.customHashtags || '');
     setLinkInComment(rule.linkInComment !== false);
+    setAiOptimizeCaption(rule.aiOptimizeCaption !== false);
+    setAiPromptOverride(rule.aiPromptOverride || '');
     setMaxVideosPerCheck(rule.maxVideosPerCheck || 1);
     setIsModalOpen(true);
   };
@@ -270,6 +276,8 @@ export default function YouTubeSyncPage() {
         includeDescription,
         customHashtags: customHashtags.trim(),
         linkInComment,
+        aiOptimizeCaption,
+        aiPromptOverride: aiPromptOverride.trim() || undefined,
         publishMode,
         processedVideoIds: editingRuleId
           ? youtubeRules.find((r) => r.id === editingRuleId)?.processedVideoIds || []
@@ -1541,7 +1549,32 @@ export default function YouTubeSyncPage() {
                     />
                     <span>Put Original Video Link in 1st Comment (Credit &amp; Reach)</span>
                   </label>
+
+                  <label className="flex items-center gap-2 text-xs font-bold text-indigo-800 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={aiOptimizeCaption}
+                      onChange={(e) => setAiOptimizeCaption(e.target.checked)}
+                      className="rounded accent-indigo-600"
+                    />
+                    <span>✨ AI Optimize Title, Caption &amp; #Shorts Hashtags (Gemini + KB)</span>
+                  </label>
                 </div>
+
+                {aiOptimizeCaption && (
+                  <div className="space-y-1">
+                    <label className="text-[11px] font-bold text-slate-600 block">
+                      Optional AI Shorts / Video Prompt Override
+                    </label>
+                    <input
+                      type="text"
+                      value={aiPromptOverride}
+                      onChange={(e) => setAiPromptOverride(e.target.value)}
+                      placeholder="Optional: e.g. Rewrite as urgent curiosity hook in video's original language..."
+                      className="w-full px-3 py-2 rounded-xl border border-indigo-200 text-xs text-slate-900 bg-indigo-50/40"
+                    />
+                  </div>
+                )}
 
                 {/* Submit Buttons */}
                 <div className="flex items-center justify-end gap-3 pt-4 border-t border-slate-100">

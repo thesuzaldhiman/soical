@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { generateServerCardImage } from '@/lib/services/server-image-generator';
 import { offloadBase64Media, sanitizePostMedia } from '@/lib/utils/media-storage';
 import { cleanHeadlineText } from '@/lib/utils/text-decoder';
+import { extractHighlightKeywordsWithAI, resolveUserAiConfig } from '@/lib/services/gemini-ai';
 import { getDbPool, initDbTables } from '@/lib/db/mysql';
 import { DEMO_CATEGORIES, DEMO_PAGES, INITIAL_SIG_TEMPLATES } from '@/lib/state/mock-data';
 import { Post, SigTemplate } from '@/types';
@@ -57,6 +58,7 @@ export async function POST(request: NextRequest) {
       category,
       siteName,
       postId,
+      highlightPhrase: rawHighlightPhrase,
     } = body;
 
     if (!headline || typeof headline !== 'string') {
@@ -65,6 +67,30 @@ export async function POST(request: NextRequest) {
 
     const email = resolveEmail(request, body.email);
     const pool = getDbPool();
+
+    let resolvedHighlightPhrase =
+      typeof rawHighlightPhrase === 'string' && rawHighlightPhrase.trim()
+        ? cleanHeadlineText(rawHighlightPhrase)
+        : '';
+
+    if (!resolvedHighlightPhrase && body.useAiHighlight !== false) {
+      try {
+        const aiConfig = await resolveUserAiConfig(email, request);
+        if (aiConfig.apiKey && aiConfig.settings.aiAutoHighlightEnabled !== false) {
+          const aiRes = await extractHighlightKeywordsWithAI({
+            apiKey: aiConfig.apiKey,
+            model: aiConfig.model,
+            headline,
+            knowledgeBase: aiConfig.knowledgeBase,
+          });
+          if (aiRes.highlightPhrase) {
+            resolvedHighlightPhrase = aiRes.highlightPhrase;
+          }
+        }
+      } catch (aiErr) {
+        console.warn('[api/card/generate] AI highlight skipped:', aiErr);
+      }
+    }
 
     // 1. Resolve template to use
     let templateToUse: SigTemplate | null = customTemplate || null;
@@ -111,6 +137,8 @@ export async function POST(request: NextRequest) {
     // 2. Generate Server Card Image
     const cardBase64 = await generateServerCardImage({
       headline,
+      subtitle,
+      highlightPhrase: resolvedHighlightPhrase || undefined,
       featuredImageUrl: featuredImageUrl || undefined,
       template: templateToUse,
       category: category || 'News',
@@ -157,6 +185,7 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({
       success: true,
       cardUrl: staticCardUrl,
+      highlightPhraseUsed: resolvedHighlightPhrase || undefined,
       templateUsed: {
         id: templateToUse.id,
         name: templateToUse.name,

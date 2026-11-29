@@ -1,5 +1,6 @@
 import { SigTemplate } from '@/types';
 import { cleanHeadlineText } from '@/lib/utils/text-decoder';
+import { splitLinesWithHighlights } from '@/lib/utils/highlight-segments';
 
 export interface ComposeCardOptions {
   template: SigTemplate;
@@ -282,43 +283,25 @@ function renderHeadlineInsideBox(
     startY = box.y + box.height - totalTextHeight + fontSize * 0.9 - 6;
   }
 
-  lines.forEach((line, lineIdx) => {
+  const segmentedLines = splitLinesWithHighlights(lines, highlightPhrase);
+
+  segmentedLines.forEach((segments, lineIdx) => {
+    const line = lines[lineIdx];
     const y = startY + lineIdx * lineHeight;
     const lineWidth = ctx.measureText(line).width;
 
-    let startX = box.x;
+    let curX = box.x;
     if (alignment === 'center') {
-      startX = box.x + (box.width - lineWidth) / 2;
+      curX = box.x + (box.width - lineWidth) / 2;
     } else if (alignment === 'right') {
-      startX = box.x + (box.width - lineWidth);
+      curX = box.x + (box.width - lineWidth);
     }
 
-    // Check if line contains highlight phrase
-    const cleanHighlight = highlightPhrase.trim();
-    if (cleanHighlight && line.includes(cleanHighlight)) {
-      const parts = line.split(cleanHighlight);
-      let curX = startX;
-
-      // Prefix before highlight
-      if (parts[0]) {
-        ctx.fillStyle = textColor;
-        ctx.fillText(parts[0], curX, y);
-        curX += ctx.measureText(parts[0]).width;
-      }
-
-      // Highlight phrase
-      ctx.fillStyle = highlightColor;
-      ctx.fillText(cleanHighlight, curX, y);
-      curX += ctx.measureText(cleanHighlight).width;
-
-      // Suffix after highlight
-      if (parts[1]) {
-        ctx.fillStyle = textColor;
-        ctx.fillText(parts[1], curX, y);
-      }
-    } else {
-      ctx.fillStyle = textColor;
-      ctx.fillText(line, startX, y);
+    for (const seg of segments) {
+      if (!seg.text) continue;
+      ctx.fillStyle = seg.isHighlight ? highlightColor : textColor;
+      ctx.fillText(seg.text, curX, y);
+      curX += ctx.measureText(seg.text).width;
     }
   });
 

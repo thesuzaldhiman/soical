@@ -2,7 +2,15 @@ import { NextRequest, NextResponse } from 'next/server';
 import { fetchAndParseRssFeed, RssItem } from '@/lib/services/rss-parser';
 import { dispatchToTargets, PublishTarget } from '@/lib/services/publisher';
 import { getDbPool, initDbTables } from '@/lib/db/mysql';
-import { Post } from '@/types';
+import { generateServerCardImage } from '@/lib/services/server-image-generator';
+import { offloadBase64Media } from '@/lib/utils/media-storage';
+import {
+  generateMultiPageVariationsWithAI,
+  recordLearnedTitlesToKnowledgeBase,
+  resolveUserAiConfig,
+} from '@/lib/services/gemini-ai';
+import { INITIAL_SIG_TEMPLATES } from '@/lib/state/mock-data';
+import { Post, SigTemplate } from '@/types';
 
 export async function GET(request: NextRequest) {
   try {
@@ -121,6 +129,32 @@ export async function POST(request: NextRequest) {
       results: any[];
     }> = [];
 
+    const aiConfig = await resolveUserAiConfig(body.email || body.userEmail, request);
+    const useAi = Boolean(aiConfig.apiKey) && body.aiEnabled !== false;
+    let defaultSigTemplate: SigTemplate = INITIAL_SIG_TEMPLATES[0];
+    if (body.autoGenerateImage && aiConfig.email) {
+      const pool = getDbPool();
+      if (pool) {
+        try {
+          const [tRows] = await pool.query<any[]>(
+            'SELECT sig_templates FROM app_user_data WHERE email = ? LIMIT 1',
+            [aiConfig.email]
+          );
+          if (tRows?.[0]?.sig_templates) {
+            const tmpls = typeof tRows[0].sig_templates === 'string'
+              ? JSON.parse(tRows[0].sig_templates)
+              : tRows[0].sig_templates;
+            if (Array.isArray(tmpls) && tmpls.length > 0) {
+              defaultSigTemplate =
+                tmpls.find((t: SigTemplate) => t.id === body.sigTemplateId) ||
+                tmpls.find((t: SigTemplate) => t.isDefault && t.templateImageUrl) ||
+                tmpls[0];
+            }
+          }
+        } catch {}
+      }
+    }
+
     for (const item of itemsToProcess) {
       // Build social caption
       let caption = '';
@@ -143,11 +177,116 @@ export async function POST(request: NextRequest) {
           : '';
 
       // Use generated template card image if available, else scraped image
-      const finalMediaUrl =
+      const baseMediaUrl =
         generatedMediaMap[item.id] || generatedMediaMap[item.link] || item.imageUrl || '';
 
       const isDraftMode = postStatus === 'draft';
       let targetResults: any[] = [];
+
+      // If user has Gemini API configured, generate unique clickbait title + caption + hashtags + highlight per target
+      if (useAi && (targets as PublishTarget[]).length > 0) {
+        try {
+          const aiMulti = await generateMultiPageVariationsWithAI({
+            apiKey: aiConfig.apiKey,
+            model: aiConfig.model,
+            baseTitle: item.title,
+            excerpt: item.summary,
+            category: feed.title || 'News',
+            pages: (targets as PublishTarget[]).map((t) => ({
+              id: t.id,
+              name: t.name,
+              platform: t.platform,
+              category: t.category,
+            })),
+            knowledgeBase: aiConfig.knowledgeBase,
+            rulePromptOverride: body.aiPromptOverride,
+            rewriteTitles: true,
+          });
+
+          if (aiConfig.knowledgeBase.autoLearnFromIncoming && aiConfig.email) {
+            recordLearnedTitlesToKnowledgeBase(aiConfig.email, [
+              { title: item.title, source: 'webhook', language: aiMulti.language },
+              ...aiMulti.variations.slice(0, 2).map((v) => ({
+                title: v.title,
+                source: 'webhook' as const,
+                language: aiMulti.language,
+              })),
+            ]).catch(() => {});
+          }
+
+          for (const target of targets as PublishTarget[]) {
+            const v = aiMulti.variations.find((x) => x.pageId === target.id) || aiMulti.variations[0];
+            const perTargetTitle = v?.title || item.title;
+            const perTargetCaption = v
+              ? `${v.caption}\n\n${v.hashtags.join(' ')}${
+                  !linkInComment && item.link ? `\n\n👉 पूरा पढ़ें: ${item.link}` : ''
+                }`.trim()
+              : caption;
+
+            let targetMediaUrl = baseMediaUrl;
+            if (body.autoGenerateImage && !generatedMediaMap[item.id] && !generatedMediaMap[item.link]) {
+              try {
+                const cardB64 = await generateServerCardImage({
+                  headline: perTargetTitle,
+                  highlightPhrase: v?.highlightPhrase || undefined,
+                  featuredImageUrl: item.imageUrl || undefined,
+                  template: defaultSigTemplate,
+                  category: feed.title || 'News',
+                });
+                targetMediaUrl = offloadBase64Media(cardB64) || cardB64;
+              } catch {}
+            }
+
+            if (isDraftMode) {
+              targetResults.push({
+                pageId: target.id,
+                platform: target.platform,
+                pageName: target.name,
+                status: 'draft',
+                titleUsed: perTargetTitle,
+                highlightUsed: v?.highlightPhrase,
+                mediaUrl: targetMediaUrl,
+                externalPostId: '',
+                timestamp: new Date().toISOString(),
+              });
+            } else {
+              const singleRes = await dispatchToTargets({
+                postType: targetMediaUrl ? 'image' : 'text',
+                title: perTargetTitle,
+                message: perTargetCaption,
+                mediaUrl: targetMediaUrl,
+                linkUrl: item.link || '',
+                commentText: comment,
+                contentHtml: item.content || item.summary,
+                targets: [target],
+              });
+              targetResults.push(
+                ...(singleRes || []).map((r) => ({
+                  ...r,
+                  titleUsed: perTargetTitle,
+                  highlightUsed: v?.highlightPhrase,
+                  mediaUrl: targetMediaUrl,
+                }))
+              );
+            }
+          }
+
+          dispatchResults.push({
+            item: {
+              id: item.id,
+              title: aiMulti.variations[0]?.title || item.title,
+              link: item.link,
+              imageUrl: targetResults[0]?.mediaUrl || baseMediaUrl,
+            },
+            results: targetResults,
+          });
+          newlyAddedGuids.push(item.id);
+          if (item.link) newlyAddedGuids.push(item.link);
+          continue;
+        } catch (aiErr) {
+          console.warn('[RSS Automation] AI variation fallback to standard dispatch:', aiErr);
+        }
+      }
 
       if (isDraftMode) {
         // Safe Draft Mode: Prepare card image and formatted caption, but DO NOT dispatch live to Facebook or external APIs yet!
@@ -162,10 +301,10 @@ export async function POST(request: NextRequest) {
       } else {
         // Live auto-publishing mode
         targetResults = await dispatchToTargets({
-          postType: finalMediaUrl ? 'image' : 'text',
+          postType: baseMediaUrl ? 'image' : 'text',
           title: item.title,
           message: caption,
-          mediaUrl: finalMediaUrl,
+          mediaUrl: baseMediaUrl,
           linkUrl: item.link || '',
           commentText: comment,
           contentHtml: item.content || item.summary,
@@ -178,7 +317,7 @@ export async function POST(request: NextRequest) {
           id: item.id,
           title: item.title,
           link: item.link,
-          imageUrl: finalMediaUrl,
+          imageUrl: baseMediaUrl,
         },
         results: targetResults,
       });

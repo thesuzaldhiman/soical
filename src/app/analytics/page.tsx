@@ -61,6 +61,9 @@ function AnalyticsContent() {
   const initialPageId = searchParams.get('pageId') || 'all';
 
   const {
+    user,
+    settings,
+    updateSettings,
     pages,
     posts,
     pageAnalytics,
@@ -111,6 +114,57 @@ function AnalyticsContent() {
   const [isSyncing, setIsSyncing] = useState(false);
   const [isLoadingComments, setIsLoadingComments] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [isAnalyzingAi, setIsAnalyzingAi] = useState(false);
+  const [aiAnalyzeError, setAiAnalyzeError] = useState<string | null>(null);
+  const [aiReport, setAiReport] = useState<{
+    overallSummary: string;
+    winningPatterns: string[];
+    weakPatterns: string[];
+    bestFormatsAndTimings: string[];
+    recommendedNextTopics: Array<{ title: string; highlightPhrase: string; reason: string }>;
+    suggestedPromptImprovements: string;
+    learnedWinnersCount: number;
+  } | null>(null);
+
+  const handleRunAiAnalyzer = async () => {
+    const targetMetrics =
+      selectedPageId === 'all'
+        ? postPerformances
+        : postPerformances.filter((p) => p.pageId === selectedPageId);
+    if (targetMetrics.length === 0) {
+      setAiAnalyzeError('No post metrics available yet. Click "Sync Live Graph API" first.');
+      return;
+    }
+
+    setIsAnalyzingAi(true);
+    setAiAnalyzeError(null);
+    try {
+      const res = await fetch('/api/ai/generate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'analytics_insights',
+          email: user?.email,
+          performances: targetMetrics,
+          pageAnalytics,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) {
+        setAiAnalyzeError(data.error || 'AI performance analysis failed.');
+        return;
+      }
+      setAiReport(data.report);
+      if (data.knowledgeBase) {
+        updateSettings({ aiKnowledgeBase: data.knowledgeBase });
+      }
+      showToast('AI Performance Analysis completed & winning titles learned into Knowledge Base!');
+    } catch (err: unknown) {
+      setAiAnalyzeError(err instanceof Error ? err.message : 'Network error calling AI.');
+    } finally {
+      setIsAnalyzingAi(false);
+    }
+  };
 
   // Handle smooth URL parameter update when page changes
   const handleSelectPage = (id: string) => {
@@ -1233,6 +1287,144 @@ function AnalyticsContent() {
         </div>
       </div>
 
+      {/* 5.5 Gemini AI Performance Analyzer & Knowledge Base Trainer */}
+      <div className="bg-white rounded-3xl border border-indigo-200/80 p-5 sm:p-6 shadow-[0_4px_20px_-2px_rgba(79,70,229,0.06)] space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5">
+            <div className="w-9 h-9 rounded-2xl bg-gradient-to-br from-indigo-600 to-pink-600 text-white flex items-center justify-center shrink-0">
+              <Sparkles className="w-4 h-4" />
+            </div>
+            <div>
+              <div className="flex items-center gap-2 flex-wrap">
+                <h2 className="text-sm sm:text-base font-black text-slate-900">
+                  Gemini AI Performance Analyzer &amp; Auto-Learning
+                </h2>
+                {settings?.geminiApiKey?.trim() ? (
+                  <span className="px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 text-[10px] font-bold">
+                    API Connected
+                  </span>
+                ) : (
+                  <Link
+                    href="/settings?tab=ai"
+                    className="px-2 py-0.5 rounded-full bg-amber-50 hover:bg-amber-100 text-amber-700 border border-amber-200 text-[10px] font-bold underline"
+                  >
+                    Connect Gemini Key &rarr;
+                  </Link>
+                )}
+              </div>
+              <p className="text-[11px] text-slate-500">
+                Analyzes what clickbait hooks &amp; formats brought maximum reach, suggests next viral titles, and trains your AI Knowledge Base from winning posts.
+              </p>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            onClick={handleRunAiAnalyzer}
+            disabled={isAnalyzingAi}
+            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-gradient-to-r from-indigo-600 to-pink-600 hover:opacity-95 text-white text-xs font-bold shadow-xs transition-all disabled:opacity-50 cursor-pointer shrink-0"
+          >
+            <Sparkles className={`w-3.5 h-3.5 ${isAnalyzingAi ? 'animate-spin' : ''}`} />
+            <span>{isAnalyzingAi ? 'Analyzing Metrics...' : 'Run AI Performance Analyzer'}</span>
+          </button>
+        </div>
+
+        {aiAnalyzeError && (
+          <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 text-xs font-bold">
+            {aiAnalyzeError}
+          </div>
+        )}
+
+        {aiReport && (
+          <div className="space-y-4 pt-2 border-t border-[#EEF1F6]">
+            <div className="p-3.5 rounded-2xl bg-indigo-50/70 border border-indigo-100 text-xs text-indigo-950 font-semibold leading-relaxed">
+              {aiReport.overallSummary}
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+              <div className="p-3.5 rounded-2xl bg-emerald-50/60 border border-emerald-200/80 space-y-1.5">
+                <div className="text-[11px] font-black text-emerald-900">✅ Winning Patterns</div>
+                <ul className="space-y-1 text-[11px] text-emerald-950 list-disc pl-4">
+                  {aiReport.winningPatterns.map((p, idx) => (
+                    <li key={idx}>{p}</li>
+                  ))}
+                </ul>
+              </div>
+
+              <div className="p-3.5 rounded-2xl bg-amber-50/60 border border-amber-200/80 space-y-1.5">
+                <div className="text-[11px] font-black text-amber-900">⚠️ What Underperformed</div>
+                <ul className="space-y-1 text-[11px] text-amber-950 list-disc pl-4">
+                  {aiReport.weakPatterns.map((p, idx) => (
+                    <li key={idx}>{p}</li>
+                  ))}
+                </ul>
+              </div>
+
+              <div className="p-3.5 rounded-2xl bg-blue-50/60 border border-blue-200/80 space-y-1.5">
+                <div className="text-[11px] font-black text-blue-900">⏰ Best Formats &amp; Timing</div>
+                <ul className="space-y-1 text-[11px] text-blue-950 list-disc pl-4">
+                  {aiReport.bestFormatsAndTimings.map((p, idx) => (
+                    <li key={idx}>{p}</li>
+                  ))}
+                </ul>
+              </div>
+            </div>
+
+            {aiReport.recommendedNextTopics.length > 0 && (
+              <div className="space-y-2">
+                <div className="text-xs font-black text-slate-900">
+                  🚀 Next High-CTR Clickbait Ideas (Trained on Your Top Posts)
+                </div>
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                  {aiReport.recommendedNextTopics.map((topic, idx) => (
+                    <div
+                      key={idx}
+                      className="p-3 rounded-2xl bg-[#F8F9FD] border border-[#EEF1F6] flex flex-col justify-between gap-2"
+                    >
+                      <div>
+                        <div className="text-xs font-extrabold text-slate-900">{topic.title}</div>
+                        <div className="text-[10px] text-indigo-700 font-bold mt-0.5">
+                          Highlight: {topic.highlightPhrase}
+                        </div>
+                        <p className="text-[10px] text-slate-500 mt-1">{topic.reason}</p>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => copyToClipboard(topic.title, 'Headline')}
+                          className="px-2.5 py-1 rounded-lg bg-white border border-slate-200 text-[10px] font-bold text-slate-700 hover:bg-slate-50 cursor-pointer"
+                        >
+                          Copy Headline
+                        </button>
+                        <Link
+                          href="/composer"
+                          onClick={() => {
+                            try {
+                              sessionStorage.setItem('sap_pending_composer_text', topic.title);
+                              sessionStorage.setItem('sap_pending_composer_title', topic.title);
+                            } catch {}
+                          }}
+                          className="px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-[10px] font-bold"
+                        >
+                          Use in Composer &rarr;
+                        </Link>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {aiReport.suggestedPromptImprovements && (
+              <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 text-[11px] text-slate-700">
+                <strong className="text-slate-900">💡 Prompt Tuning Tip: </strong>
+                {aiReport.suggestedPromptImprovements}
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+
       {/* 6. Published Posts Performance & Live Comment Inbox */}
       <div className="bg-white rounded-3xl border border-[#EEF1F6] shadow-[0_4px_20px_-2px_rgba(18,28,45,0.03)] overflow-hidden">
         {/* Toolbar Header */}
@@ -1470,6 +1662,7 @@ function AnalyticsContent() {
           showToast('Comment posted to Facebook!');
         }}
         pageAccessToken={activeCommentPageToken}
+        userEmail={user?.email}
         isLoading={isLoadingComments}
       />
     </div>

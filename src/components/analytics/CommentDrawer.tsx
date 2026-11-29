@@ -15,6 +15,7 @@ import {
   ShieldAlert,
   Loader2,
   PlusCircle,
+  Sparkles,
 } from 'lucide-react';
 import { PostComment, PostPerformanceMetric } from '@/types';
 import { formatCompactNumber, formatMicroCurrency, formatTimeShort } from '@/lib/utils/formatters';
@@ -30,6 +31,7 @@ interface CommentDrawerProps {
   onSendPrivateReply: (commentId: string, message: string, pageId?: string, accessToken?: string) => Promise<void> | void;
   onCreateComment?: (postId: string, message: string, pageId?: string, accessToken?: string) => Promise<void> | void;
   pageAccessToken?: string;
+  userEmail?: string;
   isLoading?: boolean;
 }
 
@@ -44,6 +46,7 @@ export function CommentDrawer({
   onSendPrivateReply,
   onCreateComment,
   pageAccessToken,
+  userEmail,
   isLoading = false,
 }: CommentDrawerProps) {
   const [replyDrafts, setReplyDrafts] = useState<Record<string, string>>({});
@@ -52,8 +55,52 @@ export function CommentDrawer({
   const [isSubmittingNewComment, setIsSubmittingNewComment] = useState(false);
   const [dmTargetId, setDmTargetId] = useState<string | null>(null);
   const [dmDraft, setDmDraft] = useState('');
+  const [aiReplySuggestions, setAiReplySuggestions] = useState<Record<string, string[]>>({});
+  const [aiLoadingCommentId, setAiLoadingCommentId] = useState<string | null>(null);
+  const [aiErrorByComment, setAiErrorByComment] = useState<Record<string, string>>({});
+  const [aiTone, setAiTone] = useState<'engaging' | 'friendly' | 'helpful' | 'witty'>('engaging');
 
   if (!post) return null;
+
+  const handleGenerateAiReplies = async (comment: PostComment) => {
+    setAiLoadingCommentId(comment.id);
+    setAiErrorByComment((prev) => ({ ...prev, [comment.id]: '' }));
+    try {
+      const res = await fetch('/api/ai/generate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'comment_reply',
+          email: userEmail,
+          pageName: post.pageName,
+          postMessage: post.message,
+          commentAuthor: comment.authorName,
+          commentText: comment.message,
+          tone: aiTone,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) {
+        setAiErrorByComment((prev) => ({
+          ...prev,
+          [comment.id]: data.error || 'AI reply failed.',
+        }));
+        return;
+      }
+      const suggestions: string[] = Array.isArray(data.replies) ? data.replies : [];
+      setAiReplySuggestions((prev) => ({ ...prev, [comment.id]: suggestions }));
+      if (suggestions[0] && !replyDrafts[comment.id]) {
+        setReplyDrafts((prev) => ({ ...prev, [comment.id]: suggestions[0] }));
+      }
+    } catch (err: unknown) {
+      setAiErrorByComment((prev) => ({
+        ...prev,
+        [comment.id]: err instanceof Error ? err.message : 'Network error calling AI.',
+      }));
+    } finally {
+      setAiLoadingCommentId(null);
+    }
+  };
 
   const handleSendReply = async (commentId: string) => {
     const text = (replyDrafts[commentId] || '').trim();
@@ -368,32 +415,84 @@ export function CommentDrawer({
                   </div>
                 )}
 
-                {/* Public Reply Box */}
-                <div className="pl-10 flex items-center gap-2">
-                  <input
-                    type="text"
-                    value={replyDrafts[comment.id] || ''}
-                    onChange={(e) =>
-                      setReplyDrafts((prev) => ({ ...prev, [comment.id]: e.target.value }))
-                    }
-                    onKeyDown={(e) => e.key === 'Enter' && !submittingReplyId && handleSendReply(comment.id)}
-                    placeholder={`Reply as ${post.pageName}...`}
-                    disabled={submittingReplyId === comment.id}
-                    className="flex-1 px-3 py-2 rounded-xl border border-[#EEF1F6] bg-[#F8F9FD] text-xs text-slate-800 focus:outline-none focus:border-[#FF007A] focus:bg-white transition-colors disabled:opacity-60"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => handleSendReply(comment.id)}
-                    disabled={submittingReplyId === comment.id}
-                    className="inline-flex items-center gap-1 px-3.5 py-2 rounded-xl bg-gradient-to-r from-[#FF007A] to-[#FF4E98] hover:opacity-95 text-white text-xs font-bold shadow-xs transition-all disabled:opacity-60 cursor-pointer"
-                  >
-                    {submittingReplyId === comment.id ? (
-                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                    ) : (
-                      <Send className="w-3.5 h-3.5" />
+                {/* Public Reply Box + AI Reply Assistant */}
+                <div className="pl-10 space-y-2">
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                    <div className="flex items-center gap-1.5">
+                      <select
+                        value={aiTone}
+                        onChange={(e) => setAiTone(e.target.value as typeof aiTone)}
+                        className="px-2 py-1 rounded-lg border border-indigo-200 bg-indigo-50/70 text-[10px] font-bold text-indigo-900"
+                      >
+                        <option value="engaging">Engaging Tone</option>
+                        <option value="friendly">Friendly Tone</option>
+                        <option value="helpful">Helpful Tone</option>
+                        <option value="witty">Witty Tone</option>
+                      </select>
+                      <button
+                        type="button"
+                        onClick={() => handleGenerateAiReplies(comment)}
+                        disabled={aiLoadingCommentId === comment.id}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-gradient-to-r from-indigo-600 to-purple-600 hover:opacity-95 text-white text-[10px] font-bold transition-all disabled:opacity-50 cursor-pointer"
+                      >
+                        {aiLoadingCommentId === comment.id ? (
+                          <Loader2 className="w-3 h-3 animate-spin" />
+                        ) : (
+                          <Sparkles className="w-3 h-3" />
+                        )}
+                        <span>AI Reply</span>
+                      </button>
+                    </div>
+                    {aiErrorByComment[comment.id] && (
+                      <span className="text-[10px] font-bold text-rose-600">
+                        {aiErrorByComment[comment.id]}
+                      </span>
                     )}
-                    <span>{submittingReplyId === comment.id ? 'Replying...' : 'Reply'}</span>
-                  </button>
+                  </div>
+
+                  {Array.isArray(aiReplySuggestions[comment.id]) && aiReplySuggestions[comment.id].length > 0 && (
+                    <div className="flex flex-col gap-1">
+                      {aiReplySuggestions[comment.id].map((sug, idx) => (
+                        <button
+                          key={idx}
+                          type="button"
+                          onClick={() =>
+                            setReplyDrafts((prev) => ({ ...prev, [comment.id]: sug }))
+                          }
+                          className="text-left px-2.5 py-1.5 rounded-lg bg-indigo-50/60 hover:bg-indigo-100 border border-indigo-200 text-[11px] text-indigo-950 font-medium transition-colors cursor-pointer"
+                        >
+                          ✨ {sug}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="text"
+                      value={replyDrafts[comment.id] || ''}
+                      onChange={(e) =>
+                        setReplyDrafts((prev) => ({ ...prev, [comment.id]: e.target.value }))
+                      }
+                      onKeyDown={(e) => e.key === 'Enter' && !submittingReplyId && handleSendReply(comment.id)}
+                      placeholder={`Reply as ${post.pageName}...`}
+                      disabled={submittingReplyId === comment.id}
+                      className="flex-1 px-3 py-2 rounded-xl border border-[#EEF1F6] bg-[#F8F9FD] text-xs text-slate-800 focus:outline-none focus:border-[#FF007A] focus:bg-white transition-colors disabled:opacity-60"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => handleSendReply(comment.id)}
+                      disabled={submittingReplyId === comment.id}
+                      className="inline-flex items-center gap-1 px-3.5 py-2 rounded-xl bg-gradient-to-r from-[#FF007A] to-[#FF4E98] hover:opacity-95 text-white text-xs font-bold shadow-xs transition-all disabled:opacity-60 cursor-pointer"
+                    >
+                      {submittingReplyId === comment.id ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Send className="w-3.5 h-3.5" />
+                      )}
+                      <span>{submittingReplyId === comment.id ? 'Replying...' : 'Reply'}</span>
+                    </button>
+                  </div>
                 </div>
               </div>
             ))

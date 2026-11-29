@@ -99,6 +99,8 @@ function ComposerContent() {
 
   // Post Content
   const [postType, setPostType] = useState<PostType>('text');
+  const [customTitle, setCustomTitle] = useState('');
+  const [customTags, setCustomTags] = useState<string[]>([]);
   const [message, setMessage] = useState('');
   const [linkUrl, setLinkUrl] = useState('');
   const [firstComment, setFirstComment] = useState('');
@@ -107,6 +109,12 @@ function ComposerContent() {
   const [mediaFileName, setMediaFileName] = useState<string | null>(null);
   const [isAiGenerated, setIsAiGenerated] = useState(false);
   const [isUploadingMedia, setIsUploadingMedia] = useState(false);
+  const [isGeneratingAi, setIsGeneratingAi] = useState(false);
+  const [aiError, setAiError] = useState<string | null>(null);
+  const [aiPageVariations, setAiPageVariations] = useState<
+    Record<string, { pageName: string; title: string; caption: string; hashtags: string[] }>
+  >({});
+  const [usePerPageVariations, setUsePerPageVariations] = useState(false);
 
   // Post Library Modal State
   const [showLibraryModal, setShowLibraryModal] = useState(false);
@@ -186,8 +194,16 @@ function ComposerContent() {
 
     try {
       const pendingImg = sessionStorage.getItem('sap_pending_composer_image');
+      const pendingVid = sessionStorage.getItem('sap_pending_composer_video');
       const pendingTxt = sessionStorage.getItem('sap_pending_composer_text');
-      if (pendingImg) {
+      const pendingTitle = sessionStorage.getItem('sap_pending_composer_title');
+      const pendingTags = sessionStorage.getItem('sap_pending_composer_tags');
+      if (pendingVid) {
+        setMediaUrl(pendingVid);
+        setMediaMode('url');
+        setPostType('video');
+        sessionStorage.removeItem('sap_pending_composer_video');
+      } else if (pendingImg) {
         setMediaUrl(pendingImg);
         setMediaMode('url');
         setPostType('image');
@@ -196,6 +212,17 @@ function ComposerContent() {
       if (pendingTxt) {
         setMessage(pendingTxt);
         sessionStorage.removeItem('sap_pending_composer_text');
+      }
+      if (pendingTitle) {
+        setCustomTitle(pendingTitle);
+        sessionStorage.removeItem('sap_pending_composer_title');
+      }
+      if (pendingTags) {
+        try {
+          const parsedTags = JSON.parse(pendingTags);
+          if (Array.isArray(parsedTags)) setCustomTags(parsedTags);
+        } catch {}
+        sessionStorage.removeItem('sap_pending_composer_tags');
       }
     } catch {}
   }, [searchParams, posts, pages]);
@@ -494,14 +521,101 @@ function ComposerContent() {
   };
 
   const handleResetForm = () => {
+    setCustomTitle('');
+    setCustomTags([]);
     setMessage('');
     setLinkUrl('');
     setFirstComment('');
     setIsAiGenerated(false);
+    setAiPageVariations({});
+    setUsePerPageVariations(false);
+    setAiError(null);
     removeMedia();
     setScheduledDateTime('');
     setIsScheduleMode(false);
     setStatusBanner(null);
+  };
+
+  const handleAiGenerateCaption = async (multiPage: boolean) => {
+    const seedText = (message || customTitle).trim();
+    if (!seedText) {
+      setAiError('Write a topic, news headline, or draft in the box first.');
+      return;
+    }
+    const targetPages = pages.filter((p) => selectedPageIds.includes(p.id));
+    if (multiPage && targetPages.length < 2) {
+      setAiError('Select at least 2 target pages on the right for unique per-page variations.');
+      return;
+    }
+
+    setIsGeneratingAi(true);
+    setAiError(null);
+    try {
+      if (multiPage) {
+        const res = await fetch('/api/ai/generate', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            action: 'multi_page',
+            email: user?.email,
+            baseTitle: customTitle || seedText.split('\n')[0],
+            excerpt: seedText,
+            pages: targetPages.map((p) => ({
+              id: p.id,
+              name: p.name,
+              platform: p.platform,
+              category: p.category,
+            })),
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok || !data.success) {
+          setAiError(data.error || 'AI variation generation failed.');
+          return;
+        }
+        const map: Record<string, { pageName: string; title: string; caption: string; hashtags: string[] }> = {};
+        for (const v of data.variations || []) {
+          map[v.pageId] = {
+            pageName: v.pageName || targetPages.find((p) => p.id === v.pageId)?.name || 'Page',
+            title: v.title || '',
+            caption: `${v.caption}${v.hashtags?.length ? `\n\n${v.hashtags.join(' ')}` : ''}`.trim(),
+            hashtags: v.hashtags || [],
+          };
+        }
+        setAiPageVariations(map);
+        setUsePerPageVariations(true);
+        const firstVar = data.variations?.[0];
+        if (firstVar) {
+          setCustomTitle(firstVar.title || customTitle);
+        }
+      } else {
+        const platforms = Array.from(new Set(targetPages.map((p) => p.platform)));
+        const res = await fetch('/api/ai/generate', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            action: 'caption',
+            email: user?.email,
+            topic: seedText,
+            postType,
+            platforms: platforms.length > 0 ? platforms : ['facebook'],
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok || !data.success) {
+          setAiError(data.error || 'AI caption generation failed.');
+          return;
+        }
+        if (data.title) setCustomTitle(data.title);
+        if (data.caption) setMessage(data.caption);
+        if (Array.isArray(data.tags)) setCustomTags(data.tags);
+        setUsePerPageVariations(false);
+      }
+    } catch (err: unknown) {
+      setAiError(err instanceof Error ? err.message : 'Network error calling AI.');
+    } finally {
+      setIsGeneratingAi(false);
+    }
   };
 
   const handlePublish = async (mode: 'now' | 'schedule' | 'draft') => {
@@ -566,20 +680,39 @@ function ComposerContent() {
       return;
     }
 
+    const targetPagesAll = pages.filter((p) => selectedPageIds.includes(p.id));
+    const hasPerPageAi =
+      usePerPageVariations &&
+      targetPagesAll.length > 1 &&
+      targetPagesAll.some((pg) => Boolean(aiPageVariations[pg.id]));
+
+    const resolveCopyForPage = (pgId: string) => {
+      if (hasPerPageAi && aiPageVariations[pgId]) {
+        return {
+          title: aiPageVariations[pgId].title || customTitle || undefined,
+          caption: aiPageVariations[pgId].caption || message,
+        };
+      }
+      return {
+        title: customTitle || undefined,
+        caption: message,
+      };
+    };
+
     if (mode === 'schedule') {
-      const targetPages = pages.filter((p) => selectedPageIds.includes(p.id));
+      const targetPages = targetPagesAll;
       const effIntervalEnabled = composerIntervalEnabled || (settings?.pageIntervalMinSeconds ?? 0) > 0 || (settings?.pageIntervalMaxSeconds ?? 0) > 0;
       const effMin = composerIntervalEnabled ? composerIntervalMinSec : (settings?.pageIntervalMinSeconds || 60);
       const effMax = composerIntervalEnabled ? composerIntervalMaxSec : (settings?.pageIntervalMaxSeconds || Math.max(effMin, 180));
 
-      if (targetPages.length > 1 && effIntervalEnabled && effMax > 0) {
-        // Multi-page staggered schedule
+      if (targetPages.length > 1 && ((effIntervalEnabled && effMax > 0) || hasPerPageAi)) {
+        // Multi-page staggered or per-page AI schedule
         const baseTimeMs = new Date(scheduledDateTime).getTime();
         let cumulativeDelaySec = 0;
 
         for (let i = 0; i < targetPages.length; i++) {
           const pg = targetPages[i];
-          if (i > 0) {
+          if (i > 0 && effIntervalEnabled && effMax > 0) {
             const randDelay =
               Math.floor(
                 Math.random() * (Math.max(effMin, effMax) - effMin + 1)
@@ -587,10 +720,12 @@ function ComposerContent() {
             cumulativeDelaySec += randDelay;
           }
           const itemScheduledAt = new Date(baseTimeMs + cumulativeDelaySec * 1000).toISOString();
+          const copy = resolveCopyForPage(pg.id);
 
           const scheduledItem = createPost({
             postType,
-            message,
+            title: copy.title,
+            message: copy.caption,
             mediaUrl: activeMediaUrl || undefined,
             linkUrl: activeLinkUrl || undefined,
             commentText: firstComment.trim() || undefined,
@@ -613,7 +748,9 @@ function ComposerContent() {
         setIsSubmitting(false);
         setStatusBanner({
           type: 'success',
-          text: `Scheduled across ${targetPages.length} pages starting at ${new Date(scheduledDateTime).toLocaleTimeString()} with staggered ${effMin}s–${effMax}s random intervals!`,
+          text: hasPerPageAi
+            ? `Scheduled ${targetPages.length} pages with unique AI titles, captions & hashtags!`
+            : `Scheduled across ${targetPages.length} pages starting at ${new Date(scheduledDateTime).toLocaleTimeString()} with staggered ${effMin}s–${effMax}s random intervals!`,
         });
         setTimeout(() => router.push('/library?status=scheduled'), 1200);
         return;
@@ -622,6 +759,7 @@ function ComposerContent() {
       // Standard single post schedule
       const newScheduled = createPost({
         postType,
+        title: customTitle || undefined,
         message,
         mediaUrl: activeMediaUrl || undefined,
         linkUrl: activeLinkUrl || undefined,
@@ -649,7 +787,7 @@ function ComposerContent() {
     }
 
     // Immediate live publish
-    const targetPages = pages.filter((p) => selectedPageIds.includes(p.id));
+    const targetPages = targetPagesAll;
 
     // MULTI-PAGE STAGGERED PUBLISH:
     // If multiple pages are selected and staggered interval is enabled:
@@ -662,6 +800,7 @@ function ComposerContent() {
       setPublishingMessage(`Publishing live to 1st page (${targetPages[0].name}) and queuing remaining ${targetPages.length - 1} pages with anti-ban delay...`);
       const firstPage = targetPages[0];
       const acc0 = accounts.find((a) => a.id === firstPage.accountId);
+      const firstCopy = resolveCopyForPage(firstPage.id);
 
       try {
         const res = await fetch('/api/publish', {
@@ -669,10 +808,12 @@ function ComposerContent() {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             postType,
-            message,
+            title: firstCopy.title,
+            message: firstCopy.caption,
             mediaUrl: activeMediaUrl || undefined,
             linkUrl: activeLinkUrl || undefined,
             commentText: firstComment.trim() || undefined,
+            tags: customTags.length > 0 ? customTags : undefined,
             isAiGenerated,
             targets: [
               {
@@ -694,7 +835,8 @@ function ComposerContent() {
 
         const publishedPost = createPost({
           postType,
-          message,
+          title: firstCopy.title,
+          message: firstCopy.caption,
           mediaUrl: activeMediaUrl || undefined,
           linkUrl: activeLinkUrl || undefined,
           commentText: firstComment.trim() || undefined,
@@ -717,6 +859,7 @@ function ComposerContent() {
         let cumulativeDelaySec = 0;
         for (let i = 1; i < targetPages.length; i++) {
           const nextPg = targetPages[i];
+          const nextCopy = resolveCopyForPage(nextPg.id);
           const randDelay =
             Math.floor(
               Math.random() * (Math.max(effLiveMin, effLiveMax) - effLiveMin + 1)
@@ -726,7 +869,8 @@ function ComposerContent() {
 
           const staggeredPost = createPost({
             postType,
-            message,
+            title: nextCopy.title,
+            message: nextCopy.caption,
             mediaUrl: activeMediaUrl || undefined,
             linkUrl: activeLinkUrl || undefined,
             commentText: firstComment.trim() || undefined,
@@ -771,6 +915,85 @@ function ComposerContent() {
       }
     }
 
+    // Immediate multi-page publish with unique AI content per page
+    if (hasPerPageAi) {
+      setPublishingMessage(`Publishing unique AI variations to ${targetPages.length} pages...`);
+      try {
+        const aggregatedResults: any[] = [];
+        for (const pg of targetPages) {
+          const acc = accounts.find((a) => a.id === pg.accountId);
+          const copy = resolveCopyForPage(pg.id);
+          const res = await fetch('/api/publish', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              postType,
+              title: copy.title,
+              message: copy.caption,
+              mediaUrl: activeMediaUrl || undefined,
+              linkUrl: activeLinkUrl || undefined,
+              commentText: firstComment.trim() || undefined,
+              tags: customTags.length > 0 ? customTags : undefined,
+              isAiGenerated,
+              targets: [
+                {
+                  id: pg.id,
+                  platform: pg.platform,
+                  name: pg.name,
+                  pageId: pg.pageId,
+                  botToken: pg.botToken || acc?.botToken,
+                  chatId: pg.chatId || pg.pageId,
+                  accessToken: pg.accessToken || acc?.accessToken,
+                  metaAppId: pg.metaAppId || acc?.metaAppId,
+                  metaAppName: resolveMetaAppName(pg.metaAppId || acc?.metaAppId, pg.metaAppName || acc?.metaAppName),
+                },
+              ],
+            }),
+          });
+          const data = await res.json();
+          if (Array.isArray(data.results)) aggregatedResults.push(...data.results);
+
+          const singlePost = createPost({
+            postType,
+            title: copy.title,
+            message: copy.caption,
+            mediaUrl: activeMediaUrl || undefined,
+            linkUrl: activeLinkUrl || undefined,
+            commentText: firstComment.trim() || undefined,
+            pageIds: [pg.id],
+            status: data.overallStatus || 'published',
+            results: data.results,
+          });
+          await fetch('/api/posts', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ email: user?.email, post: singlePost }),
+          }).catch(() => {});
+        }
+
+        setIsSubmitting(false);
+        setPublishingMessage(null);
+        const anyOk = aggregatedResults.some((r) => r.status === 'success');
+        setStatusBanner({
+          type: anyOk ? 'success' : 'error',
+          text: anyOk
+            ? `Published unique AI variations across ${targetPages.length} destination(s)!`
+            : 'Publishing failed across destination pages.',
+          postUrl: aggregatedResults.find((r) => r.postUrl)?.postUrl,
+        });
+        if (anyOk) setTimeout(() => router.push('/dashboard'), 1800);
+        return;
+      } catch (err: unknown) {
+        setIsSubmitting(false);
+        setPublishingMessage(null);
+        setStatusBanner({
+          type: 'error',
+          text: err instanceof Error ? err.message : 'Failed to publish variations.',
+        });
+        return;
+      }
+    }
+
     // Standard synchronous broadcast to all destinations
     setPublishingMessage(`Broadcasting to ${selectedPageIds.length} destination(s)...`);
 
@@ -780,10 +1003,12 @@ function ComposerContent() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           postType,
+          title: customTitle || undefined,
           message,
           mediaUrl: activeMediaUrl || undefined,
           linkUrl: activeLinkUrl || undefined,
           commentText: firstComment.trim() || undefined,
+          tags: customTags.length > 0 ? customTags : undefined,
           isAiGenerated,
           targets: targetPages.map((p) => {
             const acc = accounts.find((a) => a.id === p.accountId);
@@ -1263,13 +1488,132 @@ function ComposerContent() {
               </div>
             </div>
 
+            {/* Gemini AI Assistant Toolbar */}
+            <div className="p-3.5 rounded-2xl bg-gradient-to-r from-slate-900 via-indigo-950 to-slate-900 text-white border border-indigo-500/30 shadow-sm space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <div className="w-6 h-6 rounded-lg bg-gradient-to-br from-indigo-500 to-pink-500 flex items-center justify-center">
+                    <Sparkles className="w-3.5 h-3.5 text-white" />
+                  </div>
+                  <span className="text-xs font-extrabold tracking-tight">
+                    Gemini AI Copy &amp; Clickbait Studio
+                  </span>
+                  {settings?.geminiApiKey?.trim() ? (
+                    <span className="px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-400/30 text-[9px] font-bold">
+                      Connected
+                    </span>
+                  ) : (
+                    <Link
+                      href="/settings?tab=ai"
+                      className="px-2 py-0.5 rounded-full bg-amber-500/20 hover:bg-amber-500/30 text-amber-200 border border-amber-400/30 text-[9px] font-bold underline"
+                    >
+                      Add API Key &rarr;
+                    </Link>
+                  )}
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => handleAiGenerateCaption(false)}
+                    disabled={isGeneratingAi}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white text-slate-900 hover:bg-indigo-50 text-[11px] font-extrabold transition-colors disabled:opacity-50 cursor-pointer shadow-2xs"
+                  >
+                    {isGeneratingAi ? <Loader2 className="w-3 h-3 animate-spin" /> : <Sparkles className="w-3 h-3 text-indigo-600" />}
+                    <span>{postType === 'video' ? 'AI Shorts Title & Caption' : 'AI Caption + Hashtags'}</span>
+                  </button>
+                  {selectedPageIds.length > 1 && (
+                    <button
+                      type="button"
+                      onClick={() => handleAiGenerateCaption(true)}
+                      disabled={isGeneratingAi}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-gradient-to-r from-pink-500 to-rose-500 hover:opacity-95 text-white text-[11px] font-extrabold transition-all disabled:opacity-50 cursor-pointer shadow-2xs"
+                    >
+                      <Repeat className="w-3 h-3" />
+                      <span>Unique Per-Page ({selectedPageIds.length})</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {(postType === 'video' || customTitle) && (
+                <input
+                  type="text"
+                  value={customTitle}
+                  onChange={(e) => setCustomTitle(e.target.value)}
+                  placeholder="YouTube Shorts / Reel / Post Title..."
+                  className="w-full px-3 py-2 rounded-xl border border-white/15 bg-white/10 text-xs font-semibold text-white placeholder:text-slate-300 focus:outline-none focus:border-indigo-400"
+                />
+              )}
+
+              {aiError && (
+                <div className="flex items-center justify-between gap-2 px-3 py-1.5 rounded-xl bg-rose-500/20 border border-rose-400/30 text-[11px] font-bold text-rose-200">
+                  <span>{aiError}</span>
+                  <Link href="/settings?tab=ai" className="underline text-white shrink-0">
+                    Settings &rarr;
+                  </Link>
+                </div>
+              )}
+            </div>
+
             <textarea
               rows={5}
               value={message}
               onChange={(e) => setMessage(e.target.value)}
-              placeholder="Write your post message here..."
+              placeholder="Write your post message or topic here (or paste headline and click AI Caption)..."
               className="w-full p-4 rounded-2xl border border-[#E2E8F0] text-xs sm:text-[13px] leading-relaxed text-slate-900 placeholder:text-slate-400 bg-[#F8F9FA] focus:bg-white focus:outline-none focus:border-slate-500 transition-all font-medium"
             />
+
+            {/* Editable Per-Page AI Variations */}
+            {usePerPageVariations && Object.keys(aiPageVariations).length > 0 && (
+              <div className="p-3.5 rounded-2xl bg-[#F8F9FD] border border-indigo-200 space-y-2.5">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-extrabold text-indigo-900">
+                    🔀 Per-Page Unique AI Titles, Captions &amp; Hashtags Active
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setUsePerPageVariations(false)}
+                    className="text-[10px] font-bold text-slate-500 hover:text-rose-600 cursor-pointer"
+                  >
+                    Disable Per-Page Mode
+                  </button>
+                </div>
+                <div className="space-y-2 max-h-64 overflow-y-auto pr-1">
+                  {selectedPageIds.map((pid) => {
+                    const v = aiPageVariations[pid];
+                    if (!v) return null;
+                    return (
+                      <div key={pid} className="p-2.5 rounded-xl bg-white border border-slate-200 space-y-1.5">
+                        <div className="text-[11px] font-extrabold text-slate-800">{v.pageName}</div>
+                        <input
+                          type="text"
+                          value={v.title}
+                          onChange={(e) =>
+                            setAiPageVariations((prev) => ({
+                              ...prev,
+                              [pid]: { ...prev[pid], title: e.target.value },
+                            }))
+                          }
+                          placeholder="Page clickbait title..."
+                          className="w-full px-2.5 py-1 rounded-lg border border-slate-200 text-[11px] font-bold text-slate-900"
+                        />
+                        <textarea
+                          rows={2}
+                          value={v.caption}
+                          onChange={(e) =>
+                            setAiPageVariations((prev) => ({
+                              ...prev,
+                              [pid]: { ...prev[pid], caption: e.target.value },
+                            }))
+                          }
+                          className="w-full px-2.5 py-1 rounded-lg border border-slate-200 text-[11px] text-slate-700"
+                        />
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
 
             {/* Anti-Ban Sensitive Word Scanner Notice */}
             {detectedSensitiveWords.length > 0 && (

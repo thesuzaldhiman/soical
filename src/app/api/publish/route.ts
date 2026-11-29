@@ -19,6 +19,7 @@ export async function POST(request: NextRequest) {
       isAiGenerated = false,
       intervalMinSeconds = 0,
       intervalMaxSeconds = 0,
+      tags,
       targets = [],
     } = body;
 
@@ -56,6 +57,7 @@ export async function POST(request: NextRequest) {
       isAiGenerated: Boolean(isAiGenerated),
       intervalMinSeconds: Number(intervalMinSeconds) || 0,
       intervalMaxSeconds: Number(intervalMaxSeconds) || 0,
+      tags: Array.isArray(tags) ? tags : undefined,
       targets: targets as PublishTarget[],
     });
 

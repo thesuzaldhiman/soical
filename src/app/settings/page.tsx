@@ -1,12 +1,14 @@
 'use client';
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, Suspense } from 'react';
 import Link from 'next/link';
+import { useSearchParams } from 'next/navigation';
 import { AppShell } from '@/components/layout/AppShell';
 import { useApp } from '@/lib/context/app-context';
 import { DEFAULT_SENSITIVE_WORDS, sanitizeText, findSensitiveWords } from '@/lib/utils/sensitive-words';
 import { SocialIcon } from '@/components/ui/SocialIcon';
-import { SocialPage, MetaAppConfig, AutomationLinkPlacement } from '@/types';
+import { SocialPage, MetaAppConfig, AutomationLinkPlacement, AIKnowledgeBase } from '@/types';
+import { INITIAL_SETTINGS } from '@/lib/state/mock-data';
 import {
   Settings as SettingsIcon,
   User as UserIcon,
@@ -64,12 +66,21 @@ const PAGE_INTERVAL_OPTIONS = [
 export default function SettingsPage() {
   return (
     <AppShell>
-      <SettingsContent />
+      <Suspense fallback={<div className="p-8 text-xs text-slate-500">Loading settings...</div>}>
+        <SettingsContent />
+      </Suspense>
     </AppShell>
   );
 }
 
 function SettingsContent() {
+  const searchParams = useSearchParams();
+  const initialTabParam = searchParams?.get('tab');
+  const validTabs = ['facebook', 'ai', 'youtube', 'retry', 'words', 'cron', 'profile'] as const;
+  const resolvedInitialTab = validTabs.includes(initialTabParam as (typeof validTabs)[number])
+    ? (initialTabParam as (typeof validTabs)[number])
+    : 'facebook';
+
   const {
     user,
     workspace,
@@ -84,9 +95,17 @@ function SettingsContent() {
     addPages,
     renameMetaApp,
     resolveMetaAppName,
+    postPerformances,
   } = useApp();
 
-  const [activeTab, setActiveTab] = useState<'facebook' | 'youtube' | 'retry' | 'words' | 'cron' | 'profile'>('facebook');
+  const [activeTab, setActiveTab] = useState<'facebook' | 'ai' | 'youtube' | 'retry' | 'words' | 'cron' | 'profile'>(resolvedInitialTab);
+
+  useEffect(() => {
+    const tabParam = searchParams?.get('tab');
+    if (tabParam && validTabs.includes(tabParam as (typeof validTabs)[number])) {
+      setActiveTab(tabParam as (typeof validTabs)[number]);
+    }
+  }, [searchParams]);
 
   // Facebook App
   const [fbAppId, setFbAppId] = useState(settings?.metaAppId || '');
@@ -179,6 +198,27 @@ function SettingsContent() {
   const [cronSecret, setCronSecret] = useState(settings?.cronSecretKey || 'sap_live_secret_k8f93a7d2b0e');
   const [copiedField, setCopiedField] = useState<string | null>(null);
 
+  // Google Gemini AI & Knowledge Base (Per-User BYOK)
+  const defaultKb: AIKnowledgeBase = INITIAL_SETTINGS.aiKnowledgeBase!;
+  const [geminiApiKey, setGeminiApiKey] = useState(settings?.geminiApiKey || '');
+  const [showGeminiKey, setShowGeminiKey] = useState(false);
+  const [geminiModel, setGeminiModel] = useState(settings?.geminiModel || 'gemini-2.5-flash');
+  const [aiAutoHighlightEnabled, setAiAutoHighlightEnabled] = useState(
+    settings?.aiAutoHighlightEnabled ?? true
+  );
+  const [aiMultiPageRewriteEnabled, setAiMultiPageRewriteEnabled] = useState(
+    settings?.aiMultiPageRewriteEnabled ?? true
+  );
+  const [aiKnowledgeBase, setAiKnowledgeBase] = useState<AIKnowledgeBase>(
+    settings?.aiKnowledgeBase ? { ...defaultKb, ...settings.aiKnowledgeBase } : defaultKb
+  );
+  const [newSampleTitlesRaw, setNewSampleTitlesRaw] = useState('');
+  const [newSampleCategory, setNewSampleCategory] = useState('');
+  const [isTestingGemini, setIsTestingGemini] = useState(false);
+  const [geminiTestStatus, setGeminiTestStatus] = useState<{ ok: boolean; msg: string } | null>(null);
+  const [isSyncingKbAnalytics, setIsSyncingKbAnalytics] = useState(false);
+  const [kbFilter, setKbFilter] = useState<'all' | 'manual' | 'analytics' | 'auto'>('all');
+
   // Profile & Workspace
   const [userName, setUserName] = useState(user?.name || '');
   const [userEmail, setUserEmail] = useState(user?.email || '');
@@ -234,6 +274,13 @@ function SettingsContent() {
         setSensitiveWordsRaw(settings.sensitiveWords.join(', '));
       }
       if (settings.cronSecretKey !== undefined) setCronSecret(settings.cronSecretKey);
+      if (settings.geminiApiKey !== undefined) setGeminiApiKey(settings.geminiApiKey);
+      if (settings.geminiModel !== undefined) setGeminiModel(settings.geminiModel || 'gemini-2.5-flash');
+      if (settings.aiAutoHighlightEnabled !== undefined) setAiAutoHighlightEnabled(settings.aiAutoHighlightEnabled);
+      if (settings.aiMultiPageRewriteEnabled !== undefined) setAiMultiPageRewriteEnabled(settings.aiMultiPageRewriteEnabled);
+      if (settings.aiKnowledgeBase) {
+        setAiKnowledgeBase({ ...defaultKb, ...settings.aiKnowledgeBase });
+      }
     }
   }, [isHydrated, settings]);
 
@@ -641,6 +688,148 @@ function SettingsContent() {
     setRevealedSecrets((prev) => ({ ...prev, [appId]: !prev[appId] }));
   };
 
+  const handleTestGeminiKey = async () => {
+    const key = geminiApiKey.trim();
+    if (!key) {
+      setGeminiTestStatus({ ok: false, msg: 'Please paste your Google Gemini API key first.' });
+      return;
+    }
+    setIsTestingGemini(true);
+    setGeminiTestStatus(null);
+    try {
+      const res = await fetch('/api/ai/test-key', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: user?.email, apiKey: key, model: geminiModel }),
+      });
+      const data = await res.json();
+      if (data.success) {
+        setGeminiTestStatus({ ok: true, msg: data.message || `Verified with ${geminiModel}` });
+      } else {
+        setGeminiTestStatus({ ok: false, msg: data.error || 'Verification failed' });
+      }
+    } catch (err: unknown) {
+      setGeminiTestStatus({
+        ok: false,
+        msg: err instanceof Error ? err.message : 'Network error verifying API key',
+      });
+    } finally {
+      setIsTestingGemini(false);
+    }
+  };
+
+  const handleAddSampleTitles = () => {
+    const lines = newSampleTitlesRaw
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .filter((s) => s.length >= 4);
+    if (lines.length === 0) return;
+
+    const existingSet = new Set(aiKnowledgeBase.examples.map((e) => e.title.trim().toLowerCase()));
+    const nowIso = new Date().toISOString();
+    const additions = lines
+      .filter((t) => !existingSet.has(t.toLowerCase()))
+      .map((title) => ({
+        id: `kb_manual_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+        title,
+        category: newSampleCategory.trim() || undefined,
+        source: 'manual' as const,
+        createdAt: nowIso,
+      }));
+
+    if (additions.length === 0) {
+      setNewSampleTitlesRaw('');
+      return;
+    }
+
+    const updatedKb: AIKnowledgeBase = {
+      ...aiKnowledgeBase,
+      examples: [...additions, ...aiKnowledgeBase.examples].slice(0, 65),
+      updatedAt: nowIso,
+    };
+    setAiKnowledgeBase(updatedKb);
+    updateSettings({ aiKnowledgeBase: updatedKb });
+    setNewSampleTitlesRaw('');
+    setNewSampleCategory('');
+  };
+
+  const handleDeleteKbExample = (id: string) => {
+    const updatedKb: AIKnowledgeBase = {
+      ...aiKnowledgeBase,
+      examples: aiKnowledgeBase.examples.filter((e) => e.id !== id),
+      updatedAt: new Date().toISOString(),
+    };
+    setAiKnowledgeBase(updatedKb);
+    updateSettings({ aiKnowledgeBase: updatedKb });
+  };
+
+  const handleSyncKbFromAnalytics = async () => {
+    if (!user?.email) return;
+    setIsSyncingKbAnalytics(true);
+    try {
+      const res = await fetch('/api/ai/knowledge', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email: user.email,
+          action: 'sync_from_analytics',
+          performances: postPerformances,
+        }),
+      });
+      const data = await res.json();
+      if (data.success && data.knowledgeBase) {
+        setAiKnowledgeBase({ ...defaultKb, ...data.knowledgeBase });
+        updateSettings({ aiKnowledgeBase: data.knowledgeBase });
+        setGeminiTestStatus({
+          ok: true,
+          msg: `Knowledge Base updated with top performing posts (${data.knowledgeBase.examples?.length || 0} examples).`,
+        });
+      }
+    } finally {
+      setIsSyncingKbAnalytics(false);
+    }
+  };
+
+  const handleRemoveGeminiKey = () => {
+    setGeminiApiKey('');
+    setShowGeminiKey(false);
+    updateSettings({ geminiApiKey: '' });
+    setGeminiTestStatus({
+      ok: true,
+      msg: 'Google Gemini API key removed and disconnected from your account.',
+    });
+  };
+
+  const handleClearAutoLearnedKb = () => {
+    const manualOnly = aiKnowledgeBase.examples.filter((e) => e.source === 'manual');
+    const updatedKb: AIKnowledgeBase = {
+      ...aiKnowledgeBase,
+      examples: manualOnly,
+      learnedPatternsSummary: '',
+      updatedAt: new Date().toISOString(),
+    };
+    setAiKnowledgeBase(updatedKb);
+    updateSettings({ aiKnowledgeBase: updatedKb });
+    setGeminiTestStatus({
+      ok: true,
+      msg: 'Cleared auto-learned Knowledge Base items (manual examples preserved).',
+    });
+  };
+
+  const handleRemoveYouTubeApi = (mode: 'api_key' | 'oauth_all') => {
+    if (mode === 'api_key') {
+      setYtApiKey('');
+      updateSettings({ ytApiKey: '' });
+    } else {
+      setYtClientId('');
+      setYtClientSecret('');
+      setYtApiKey('');
+      updateSettings({ ytClientId: '', ytClientSecret: '', ytApiKey: '' });
+    }
+    setSavedSuccess(true);
+    setTimeout(() => setSavedSuccess(false), 2500);
+  };
+
   const handleSave = (e: React.FormEvent) => {
     e.preventDefault();
 
@@ -650,6 +839,11 @@ function SettingsContent() {
       .filter(Boolean);
 
     const defaultApp = metaApps.find((a) => a.isDefault) || metaApps[0];
+
+    const updatedKb: AIKnowledgeBase = {
+      ...aiKnowledgeBase,
+      updatedAt: new Date().toISOString(),
+    };
 
     // 1. Save settings to state and persistent storage
     updateSettings({
@@ -676,6 +870,11 @@ function SettingsContent() {
       automationCommentTemplate: automationCommentTemplate.trim() || '👉 पूरी खबर यहाँ पढ़ें: {link}',
       sensitiveWords: wordsArray.length > 0 ? wordsArray : DEFAULT_SENSITIVE_WORDS,
       cronSecretKey: cronSecret.trim(),
+      geminiApiKey: geminiApiKey.trim(),
+      geminiModel: geminiModel.trim() || 'gemini-2.5-flash',
+      aiAutoHighlightEnabled,
+      aiMultiPageRewriteEnabled,
+      aiKnowledgeBase: updatedKb,
     });
 
     // 2. Update user profile and workspace
@@ -711,6 +910,7 @@ function SettingsContent() {
       <div className="flex items-center gap-1.5 p-1 rounded-2xl bg-white border border-[#E2E8F0] shadow-2xs overflow-x-auto">
         {[
           { id: 'facebook', label: '📘 Facebook App' },
+          { id: 'ai', label: '✨ AI Studio & Gemini' },
           { id: 'youtube', label: '▶️ YouTube & Video' },
           { id: 'retry', label: '🔁 Auto-Retry' },
           { id: 'words', label: '🛡️ Word Filter' },
@@ -1040,19 +1240,502 @@ function SettingsContent() {
           </div>
         )}
 
+        {/* TAB: AI STUDIO & GOOGLE GEMINI KNOWLEDGE BASE */}
+        {activeTab === 'ai' && (
+          <div className="bg-white rounded-3xl border border-[#E2E8F0] p-6 sm:p-7 shadow-xs space-y-6">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-[#E2E8F0]">
+              <div className="flex items-center gap-3">
+                <div className="w-10 h-10 rounded-2xl bg-gradient-to-br from-indigo-600 via-purple-600 to-pink-500 text-white flex items-center justify-center shadow-sm shrink-0">
+                  <Sparkles className="w-5 h-5" />
+                </div>
+                <div>
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <h3 className="font-black text-sm sm:text-base text-slate-900">
+                      Google Gemini AI Studio &amp; Knowledge Base
+                    </h3>
+                    {geminiApiKey.trim() ? (
+                      <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 text-[10px] font-extrabold">
+                        <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
+                        API Connected
+                      </span>
+                    ) : (
+                      <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-amber-50 text-amber-700 border border-amber-200 text-[10px] font-extrabold">
+                        Not Connected
+                      </span>
+                    )}
+                  </div>
+                  <p className="text-[11px] text-slate-500 mt-0.5">
+                    Every user uses their own Google Gemini API key. Highlights, multi-page clickbait rewrites, Shorts captions &amp; analytics run strictly on your key.
+                  </p>
+                </div>
+              </div>
+              <a
+                href="https://aistudio.google.com/apikey"
+                target="_blank"
+                rel="noreferrer"
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-xs font-bold border border-indigo-200 transition-colors shrink-0 self-start sm:self-center"
+              >
+                <span>Get Gemini API Key</span>
+                <ExternalLink className="w-3 h-3" />
+              </a>
+            </div>
+
+            {/* Per-User Gemini Credentials */}
+            <div className="p-5 rounded-2xl bg-gradient-to-br from-[#F8F9FD] to-indigo-50/40 border border-indigo-200/70 space-y-4">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-2 border-b border-indigo-100">
+                <div className="flex items-center gap-2 text-xs font-extrabold text-slate-800">
+                  <KeyRound className="w-4 h-4 text-indigo-600" />
+                  <span>Personal Gemini API Key (BYOK)</span>
+                  {geminiApiKey.trim().length > 8 && (
+                    <span className="px-2 py-0.5 rounded-md bg-white border border-slate-200 font-mono text-[10px] text-slate-500">
+                      {geminiApiKey.trim().slice(0, 6)}••••{geminiApiKey.trim().slice(-4)}
+                    </span>
+                  )}
+                </div>
+                {geminiApiKey.trim() && (
+                  <button
+                    type="button"
+                    onClick={handleRemoveGeminiKey}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 text-[11px] font-bold transition-colors cursor-pointer self-start sm:self-center"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    <span>Remove / Disconnect API Key</span>
+                  </button>
+                )}
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div className="sm:col-span-2">
+                  <label className="text-xs font-bold text-slate-700 block mb-1">
+                    Google Gemini API Key
+                  </label>
+                  <div className="relative flex items-center gap-2">
+                    <div className="relative flex-1">
+                      <input
+                        type={showGeminiKey ? 'text' : 'password'}
+                        value={geminiApiKey}
+                        onChange={(e) => setGeminiApiKey(e.target.value)}
+                        placeholder="AIzaSy... (Saved strictly to your own user account)"
+                        className="w-full px-3.5 py-2.5 pr-10 rounded-xl border border-[#E2E8F0] bg-white text-xs text-slate-900 font-mono focus:outline-none focus:border-indigo-400"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowGeminiKey((v) => !v)}
+                        className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 cursor-pointer"
+                        title={showGeminiKey ? 'Hide API Key' : 'Show API Key'}
+                      >
+                        {showGeminiKey ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                      </button>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={handleTestGeminiKey}
+                      disabled={isTestingGemini || !geminiApiKey.trim()}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold transition-colors disabled:opacity-50 shrink-0 cursor-pointer"
+                    >
+                      {isTestingGemini ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <CheckCircle2 className="w-3.5 h-3.5" />}
+                      <span>Test Key</span>
+                    </button>
+                  </div>
+                </div>
+
+                <div>
+                  <label className="text-xs font-bold text-slate-700 block mb-1">
+                    Gemini Model
+                  </label>
+                  <select
+                    value={geminiModel}
+                    onChange={(e) => setGeminiModel(e.target.value)}
+                    className="w-full px-3 py-2.5 rounded-xl border border-[#E2E8F0] bg-white text-xs font-semibold text-slate-800 focus:outline-none focus:border-indigo-400"
+                  >
+                    <option value="gemini-2.5-flash">Gemini 2.5 Flash (Recommended)</option>
+                    <option value="gemini-2.5-pro">Gemini 2.5 Pro (Deep Copy)</option>
+                    <option value="gemini-2.0-flash">Gemini 2.0 Flash</option>
+                  </select>
+                </div>
+              </div>
+
+              {geminiTestStatus && (
+                <div
+                  className={`px-3.5 py-2.5 rounded-xl text-xs font-bold flex items-center gap-2 border ${
+                    geminiTestStatus.ok
+                      ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                      : 'bg-rose-50 text-rose-800 border-rose-200'
+                  }`}
+                >
+                  {geminiTestStatus.ok ? (
+                    <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                  ) : (
+                    <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />
+                  )}
+                  <span>{geminiTestStatus.msg}</span>
+                </div>
+              )}
+
+              {/* Automation Feature Toggles */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+                {[
+                  {
+                    checked: aiAutoHighlightEnabled,
+                    onToggle: () => setAiAutoHighlightEnabled((v) => !v),
+                    title: '🎨 Auto-Highlight Image Keywords',
+                    desc: 'Picks 1–3 high-impact words/numbers per card & renders them in highlight color.',
+                  },
+                  {
+                    checked: aiMultiPageRewriteEnabled,
+                    onToggle: () => setAiMultiPageRewriteEnabled((v) => !v),
+                    title: '🔀 Multi-Page Unique Titles & Images',
+                    desc: 'Creates unique clickbait titles, separate images, captions & hashtags for each page.',
+                  },
+                  {
+                    checked: aiKnowledgeBase.autoLearnFromIncoming,
+                    onToggle: () =>
+                      setAiKnowledgeBase((prev) => ({
+                        ...prev,
+                        autoLearnFromIncoming: !prev.autoLearnFromIncoming,
+                      })),
+                    title: '🧠 Self-Learn Incoming Styles',
+                    desc: 'Learns title patterns & languages from WordPress, RSS, Reels & YouTube Sync.',
+                  },
+                  {
+                    checked: aiKnowledgeBase.autoLearnFromAnalytics,
+                    onToggle: () =>
+                      setAiKnowledgeBase((prev) => ({
+                        ...prev,
+                        autoLearnFromAnalytics: !prev.autoLearnFromAnalytics,
+                      })),
+                    title: '📈 Auto-Learn Winning Analytics',
+                    desc: 'Saves top-reach/engagement post titles in Knowledge Base to guide future hooks.',
+                  },
+                ].map((item, idx) => (
+                  <button
+                    key={idx}
+                    type="button"
+                    onClick={item.onToggle}
+                    className={`flex items-start justify-between gap-3 p-3.5 rounded-2xl border text-left transition-all cursor-pointer ${
+                      item.checked
+                        ? 'bg-white border-indigo-300 shadow-2xs'
+                        : 'bg-white/60 border-[#E2E8F0] opacity-75'
+                    }`}
+                  >
+                    <div className="min-w-0">
+                      <span className="text-xs font-extrabold text-slate-900 block">{item.title}</span>
+                      <span className="text-[10px] text-slate-500 leading-relaxed block mt-0.5">
+                        {item.desc}
+                      </span>
+                    </div>
+                    <span
+                      className={`w-9 h-5 rounded-full p-0.5 transition-colors shrink-0 mt-0.5 ${
+                        item.checked ? 'bg-indigo-600' : 'bg-slate-300'
+                      }`}
+                    >
+                      <span
+                        className={`block w-4 h-4 rounded-full bg-white shadow-xs transition-transform ${
+                          item.checked ? 'translate-x-4' : 'translate-x-0'
+                        }`}
+                      />
+                    </span>
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {/* Clickbait Style Prompt Studio */}
+            <div className="p-5 rounded-2xl border border-[#E2E8F0] space-y-4">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <div>
+                  <h4 className="text-xs font-black text-slate-900">
+                    🎯 Clickbait Title Prompt &amp; Multi-Language Style Rules
+                  </h4>
+                  <p className="text-[10px] text-slate-500">
+                    AI matches the input news language automatically (Hindi, English, Hinglish, Punjabi, etc.). Pick a quick preset or write your own prompt.
+                  </p>
+                </div>
+                <select
+                  value={aiKnowledgeBase.clickbaitLevel}
+                  onChange={(e) =>
+                    setAiKnowledgeBase((prev) => ({
+                      ...prev,
+                      clickbaitLevel: e.target.value as AIKnowledgeBase['clickbaitLevel'],
+                    }))
+                  }
+                  className="px-3 py-1.5 rounded-xl border border-indigo-200 bg-indigo-50 text-indigo-900 text-xs font-bold"
+                >
+                  <option value="curiosity">Curiosity Gap (Soft &amp; Smart)</option>
+                  <option value="balanced">Balanced Viral News (Recommended)</option>
+                  <option value="viral_breaking">High-Urgency Breaking Clickbait</option>
+                </select>
+              </div>
+
+              {/* 1-Click Prompt Presets */}
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="text-[10px] font-bold text-slate-400 mr-1">Quick Presets:</span>
+                {[
+                  {
+                    label: '🔥 Viral Breaking Clickbait',
+                    level: 'viral_breaking' as const,
+                    prompt:
+                      'Write urgent, scroll-stopping viral news headlines (7–12 words) in the exact same language as the input. Highlight shocking numbers, sudden decisions, or dramatic twists with strong curiosity while staying truthful.',
+                  },
+                  {
+                    label: '🤔 Curiosity Gap Hooks',
+                    level: 'curiosity' as const,
+                    prompt:
+                      'Write intriguing curiosity-gap headlines that make readers wonder "what happened next?" without revealing the final twist in the title. Keep under 12 words in the exact input language.',
+                  },
+                  {
+                    label: '📰 Clean News Desk',
+                    level: 'balanced' as const,
+                    prompt:
+                      'Write crisp, punchy, high-CTR newsroom headlines (8–14 words) in the exact input language. Lead with the strongest fact or impact without hype or fake claims.',
+                  },
+                  {
+                    label: '↺ Reset Default',
+                    level: defaultKb.clickbaitLevel,
+                    prompt: defaultKb.clickbaitPrompt,
+                  },
+                ].map((preset) => (
+                  <button
+                    key={preset.label}
+                    type="button"
+                    onClick={() =>
+                      setAiKnowledgeBase((prev) => ({
+                        ...prev,
+                        clickbaitLevel: preset.level,
+                        clickbaitPrompt: preset.prompt,
+                      }))
+                    }
+                    className="px-2.5 py-1 rounded-lg bg-[#F8F9FD] hover:bg-indigo-50 border border-[#E2E8F0] hover:border-indigo-200 text-[10px] font-bold text-slate-700 hover:text-indigo-800 transition-colors cursor-pointer"
+                  >
+                    {preset.label}
+                  </button>
+                ))}
+              </div>
+
+              <div>
+                <label className="text-xs font-bold text-slate-700 block mb-1">
+                  Master Clickbait Title Prompt (Applied to Multi-Page, Composer &amp; Image Cards)
+                </label>
+                <textarea
+                  rows={3}
+                  value={aiKnowledgeBase.clickbaitPrompt}
+                  onChange={(e) =>
+                    setAiKnowledgeBase((prev) => ({ ...prev, clickbaitPrompt: e.target.value }))
+                  }
+                  placeholder="e.g. Write high-CTR curiosity headlines in the same language as the news. Keep under 12 words."
+                  className="w-full px-3.5 py-2.5 rounded-xl border border-[#E2E8F0] bg-[#F8F9FA] focus:bg-white text-xs text-slate-900 focus:outline-none focus:border-indigo-400"
+                />
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="text-xs font-bold text-slate-700 block mb-1">
+                    YouTube Shorts &amp; Reel Prompt
+                  </label>
+                  <textarea
+                    rows={2}
+                    value={aiKnowledgeBase.youtubePrompt || ''}
+                    onChange={(e) =>
+                      setAiKnowledgeBase((prev) => ({ ...prev, youtubePrompt: e.target.value }))
+                    }
+                    className="w-full px-3 py-2 rounded-xl border border-[#E2E8F0] bg-[#F8F9FA] focus:bg-white text-xs text-slate-900"
+                  />
+                </div>
+                <div>
+                  <label className="text-xs font-bold text-slate-700 block mb-1">
+                    Image Highlight Extraction Prompt
+                  </label>
+                  <textarea
+                    rows={2}
+                    value={aiKnowledgeBase.imageHighlightPrompt || ''}
+                    onChange={(e) =>
+                      setAiKnowledgeBase((prev) => ({ ...prev, imageHighlightPrompt: e.target.value }))
+                    }
+                    className="w-full px-3 py-2 rounded-xl border border-[#E2E8F0] bg-[#F8F9FA] focus:bg-white text-xs text-slate-900"
+                  />
+                </div>
+              </div>
+            </div>
+
+            {/* Self-Learning Knowledge Base Bank */}
+            <div className="p-5 rounded-2xl border border-[#E2E8F0] space-y-4">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <div>
+                  <h4 className="text-xs font-black text-slate-900">
+                    📚 AI Title Knowledge Base ({aiKnowledgeBase.examples.length} examples)
+                  </h4>
+                  <p className="text-[10px] text-slate-500">
+                    {aiKnowledgeBase.learnedPatternsSummary ||
+                      'Paste sample clickbait headlines below or sync winners from Analytics. AI learns and mimics these patterns automatically.'}
+                  </p>
+                </div>
+                <div className="flex items-center gap-2 shrink-0 flex-wrap">
+                  <button
+                    type="button"
+                    onClick={handleSyncKbFromAnalytics}
+                    disabled={isSyncingKbAnalytics}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 text-xs font-bold transition-colors cursor-pointer"
+                  >
+                    {isSyncingKbAnalytics ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <RefreshCw className="w-3.5 h-3.5" />
+                    )}
+                    <span>Learn from Analytics</span>
+                  </button>
+                  {aiKnowledgeBase.examples.some((e) => e.source !== 'manual') && (
+                    <button
+                      type="button"
+                      onClick={handleClearAutoLearnedKb}
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-slate-100 hover:bg-rose-50 text-slate-600 hover:text-rose-700 border border-slate-200 hover:border-rose-200 text-xs font-bold transition-colors cursor-pointer"
+                    >
+                      <Trash2 className="w-3 h-3" />
+                      <span>Clear Auto-Learned</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-4 gap-2">
+                <textarea
+                  rows={2}
+                  value={newSampleTitlesRaw}
+                  onChange={(e) => setNewSampleTitlesRaw(e.target.value)}
+                  placeholder="Paste 1 or more sample clickbait titles (one per line)..."
+                  className="sm:col-span-3 px-3 py-2 rounded-xl border border-[#E2E8F0] bg-[#F8F9FA] focus:bg-white text-xs text-slate-900"
+                />
+                <div className="flex flex-col gap-2">
+                  <input
+                    type="text"
+                    value={newSampleCategory}
+                    onChange={(e) => setNewSampleCategory(e.target.value)}
+                    placeholder="Category (optional)"
+                    className="px-3 py-1.5 rounded-xl border border-[#E2E8F0] bg-[#F8F9FA] text-xs text-slate-900"
+                  />
+                  <button
+                    type="button"
+                    onClick={handleAddSampleTitles}
+                    className="inline-flex items-center justify-center gap-1 px-3 py-1.5 rounded-xl bg-slate-900 hover:bg-black text-white text-xs font-bold cursor-pointer"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>Add to KB</span>
+                  </button>
+                </div>
+              </div>
+
+              {/* KB Filter Pills */}
+              {aiKnowledgeBase.examples.length > 0 && (
+                <>
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    {[
+                      { id: 'all', label: `All (${aiKnowledgeBase.examples.length})` },
+                      {
+                        id: 'manual',
+                        label: `Manual (${aiKnowledgeBase.examples.filter((e) => e.source === 'manual').length})`,
+                      },
+                      {
+                        id: 'analytics',
+                        label: `Analytics (${aiKnowledgeBase.examples.filter((e) => e.source === 'analytics').length})`,
+                      },
+                      {
+                        id: 'auto',
+                        label: `Auto-Learned (${aiKnowledgeBase.examples.filter((e) => e.source !== 'manual' && e.source !== 'analytics').length})`,
+                      },
+                    ].map((f) => (
+                      <button
+                        key={f.id}
+                        type="button"
+                        onClick={() => setKbFilter(f.id as typeof kbFilter)}
+                        className={`px-2.5 py-1 rounded-lg text-[10px] font-bold transition-colors cursor-pointer ${
+                          kbFilter === f.id
+                            ? 'bg-indigo-600 text-white'
+                            : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                        }`}
+                      >
+                        {f.label}
+                      </button>
+                    ))}
+                  </div>
+
+                  <div className="max-h-56 overflow-y-auto space-y-1.5 pr-1">
+                    {aiKnowledgeBase.examples
+                      .filter((ex) => {
+                        if (kbFilter === 'all') return true;
+                        if (kbFilter === 'manual') return ex.source === 'manual';
+                        if (kbFilter === 'analytics') return ex.source === 'analytics';
+                        return ex.source !== 'manual' && ex.source !== 'analytics';
+                      })
+                      .map((ex) => (
+                        <div
+                          key={ex.id}
+                          className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-[#F8F9FD] border border-[#EEF1F6] text-xs"
+                        >
+                          <div className="min-w-0 flex-1 flex items-center gap-2 flex-wrap">
+                            <span
+                              className={`px-1.5 py-0.5 rounded text-[9px] font-black uppercase ${
+                                ex.source === 'manual'
+                                  ? 'bg-indigo-100 text-indigo-800'
+                                  : ex.source === 'analytics'
+                                  ? 'bg-emerald-100 text-emerald-800'
+                                  : 'bg-amber-100 text-amber-800'
+                              }`}
+                            >
+                              {ex.source}
+                            </span>
+                            {ex.language && (
+                              <span className="px-1.5 py-0.5 rounded bg-slate-200 text-slate-700 text-[9px] font-bold">
+                                {ex.language}
+                              </span>
+                            )}
+                            <span className="font-semibold text-slate-800 truncate">{ex.title}</span>
+                            {typeof ex.score === 'number' && ex.score > 0 && (
+                              <span className="text-[10px] font-bold text-emerald-700">
+                                Score: {Math.round(ex.score)}
+                              </span>
+                            )}
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteKbExample(ex.id)}
+                            className="p-1 text-slate-400 hover:text-rose-600 cursor-pointer shrink-0"
+                            title="Remove from Knowledge Base"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      ))}
+                  </div>
+                </>
+              )}
+            </div>
+          </div>
+        )}
+
         {/* TAB 2: YOUTUBE & VIDEO */}
         {activeTab === 'youtube' && (
           <div className="bg-white rounded-3xl border border-[#E2E8F0] p-6 sm:p-7 shadow-xs space-y-5">
-            <div className="flex items-center gap-2.5 pb-3 border-b border-[#E2E8F0]">
-              <span className="text-xl">▶️</span>
-              <div>
-                <h3 className="font-extrabold text-sm text-slate-900">
-                  YouTube Data API v3 & Shorts Settings
-                </h3>
-                <p className="text-[11px] text-slate-400">
-                  Configure Google Cloud API keys for publishing Hindi news video summaries as YouTube Shorts.
-                </p>
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-3 border-b border-[#E2E8F0]">
+              <div className="flex items-center gap-2.5">
+                <span className="text-xl">▶️</span>
+                <div>
+                  <h3 className="font-extrabold text-sm text-slate-900">
+                    YouTube Data API v3 &amp; Shorts Settings
+                  </h3>
+                  <p className="text-[11px] text-slate-400">
+                    Configure Google Cloud API keys for publishing Hindi news video summaries as YouTube Shorts.
+                  </p>
+                </div>
               </div>
+              {(ytApiKey.trim() || ytClientId.trim() || ytClientSecret.trim()) && (
+                <button
+                  type="button"
+                  onClick={() => handleRemoveYouTubeApi('oauth_all')}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 text-[11px] font-bold transition-colors cursor-pointer self-start sm:self-center"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  <span>Remove All YouTube API Keys</span>
+                </button>
+              )}
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
@@ -1093,9 +1776,21 @@ function SettingsContent() {
             </div>
 
             <div>
-              <label className="text-xs font-bold text-slate-700 block mb-1">
-                YouTube Data API v3 Key <span className="text-slate-400 font-normal">(Optional — for quick handle lookup)</span>
-              </label>
+              <div className="flex items-center justify-between mb-1">
+                <label className="text-xs font-bold text-slate-700 block">
+                  YouTube Data API v3 Key <span className="text-slate-400 font-normal">(Optional — for quick handle lookup)</span>
+                </label>
+                {ytApiKey.trim() && (
+                  <button
+                    type="button"
+                    onClick={() => handleRemoveYouTubeApi('api_key')}
+                    className="inline-flex items-center gap-1 text-[10px] font-bold text-rose-600 hover:underline cursor-pointer"
+                  >
+                    <Trash2 className="w-3 h-3" />
+                    <span>Remove API Key</span>
+                  </button>
+                )}
+              </div>
               <input
                 type="password"
                 value={ytApiKey}

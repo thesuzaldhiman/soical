@@ -146,7 +146,7 @@ export default function ImageGeneratorPage() {
 
 function SocialImageGeneratorContent() {
   const router = useRouter();
-  const { sigTemplates, saveSigTemplate, deleteSigTemplate } = useApp();
+  const { user, settings, sigTemplates, saveSigTemplate, deleteSigTemplate } = useApp();
 
   // Filter only image templates for Image Generator (exclude reel templates)
   const imageTemplates = useMemo(() => {
@@ -279,6 +279,42 @@ function SocialImageGeneratorContent() {
   );
   const [generatedDataUrl, setGeneratedDataUrl] = useState<string>('');
   const [isGenerating, setIsGenerating] = useState(false);
+  const [isAiWorking, setIsAiWorking] = useState(false);
+  const [aiErrorMsg, setAiErrorMsg] = useState<string | null>(null);
+
+  const handleAiHighlightOrRewrite = async (rewriteClickbait: boolean) => {
+    if (!genHeadline.trim()) return;
+    setIsAiWorking(true);
+    setAiErrorMsg(null);
+    try {
+      const res = await fetch('/api/ai/generate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'highlight',
+          email: user?.email,
+          headline: genHeadline,
+          rewriteClickbait,
+          source: 'reel',
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) {
+        setAiErrorMsg(data.error || 'AI generation failed.');
+        return;
+      }
+      if (rewriteClickbait && data.title) {
+        setGenHeadline(data.title);
+      }
+      if (data.highlightPhrase) {
+        setGenHighlight(data.highlightPhrase);
+      }
+    } catch (err: unknown) {
+      setAiErrorMsg(err instanceof Error ? err.message : 'Network error calling AI.');
+    } finally {
+      setIsAiWorking(false);
+    }
+  };
 
   // ── New Template Modal State ──
   const [isNewModalOpen, setIsNewModalOpen] = useState(false);
@@ -2332,9 +2368,25 @@ function SocialImageGeneratorContent() {
 
             {/* Headline */}
             <div>
-              <label className="text-xs font-bold text-slate-700 block mb-1">
-                News Headline (Title)
-              </label>
+              <div className="flex items-center justify-between gap-2 mb-1">
+                <label className="text-xs font-bold text-slate-700 block">
+                  News Headline (Title)
+                </label>
+                <button
+                  type="button"
+                  onClick={() => handleAiHighlightOrRewrite(true)}
+                  disabled={isAiWorking || !genHeadline.trim()}
+                  title={
+                    settings?.geminiApiKey
+                      ? 'Rewrite as clickbait & auto-highlight keywords using your Gemini key'
+                      : 'Add your Gemini API Key in Settings → AI Studio'
+                  }
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-gradient-to-r from-indigo-600 to-pink-600 text-white text-[10px] font-bold hover:opacity-95 disabled:opacity-50 cursor-pointer"
+                >
+                  <Sparkles className="w-3 h-3" />
+                  <span>{isAiWorking ? 'Working...' : 'AI Clickbait + Highlight'}</span>
+                </button>
+              </div>
               <textarea
                 rows={3}
                 value={genHeadline}
@@ -2346,16 +2398,46 @@ function SocialImageGeneratorContent() {
 
             {/* Highlight Phrase */}
             <div>
-              <label className="text-xs font-bold text-slate-700 block mb-1">
-                Highlight Phrase (Gold / Accent Color)
-              </label>
+              <div className="flex items-center justify-between gap-2 mb-1">
+                <label className="text-xs font-bold text-slate-700 block">
+                  Highlight Phrase (Accent Color)
+                </label>
+                <button
+                  type="button"
+                  onClick={() => handleAiHighlightOrRewrite(false)}
+                  disabled={isAiWorking || !genHeadline.trim()}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200 text-[10px] font-bold disabled:opacity-50 cursor-pointer"
+                >
+                  <Highlighter className="w-3 h-3" />
+                  <span>AI Pick Keywords</span>
+                </button>
+              </div>
               <input
                 type="text"
                 value={genHighlight}
                 onChange={(e) => setGenHighlight(e.target.value)}
-                placeholder="Phrase to highlight in gold..."
+                placeholder="Phrase to highlight in accent color (comma-separated for multiple)..."
                 className="w-full px-3 py-2 rounded-xl border border-[#EEF1F6] bg-[#F8F9FD] text-xs text-slate-900"
               />
+              {genHighlight.trim() && (
+                <div className="mt-1.5 flex items-center gap-1.5 flex-wrap">
+                  <span className="text-[10px] font-bold text-slate-400">Preview:</span>
+                  <span
+                    className="px-2 py-0.5 rounded-md bg-slate-900 text-[10px] font-extrabold"
+                    style={{ color: tBox.highlightColor || '#FBBF24' }}
+                  >
+                    {genHighlight}
+                  </span>
+                </div>
+              )}
+              {aiErrorMsg && (
+                <div className="mt-1.5 flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-rose-50 border border-rose-200 text-[10px] font-bold text-rose-700">
+                  <span>{aiErrorMsg}</span>
+                  <a href="/settings?tab=ai" className="underline shrink-0">
+                    AI Settings &rarr;
+                  </a>
+                </div>
+              )}
             </div>
 
             {/* Featured Image URL or File Upload */}

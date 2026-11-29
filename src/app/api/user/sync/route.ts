@@ -321,9 +321,40 @@ export async function POST(request: NextRequest) {
         );
       }
 
+      const mergedKb = (() => {
+        const dbKb = dbSettings?.aiKnowledgeBase;
+        const clientKb = payload.settings?.aiKnowledgeBase;
+        if (!dbKb && !clientKb) return undefined;
+        if (!dbKb) return clientKb;
+        if (!clientKb) return dbKb;
+        const dbLearnedMs = new Date(dbKb.lastLearnedAt || dbKb.updatedAt || 0).getTime();
+        const clientUpdatedMs = new Date(clientKb.updatedAt || 0).getTime();
+        // If server learned newer examples after the client last edited KB, merge server-learned items in
+        if (dbLearnedMs > clientUpdatedMs && Array.isArray(dbKb.examples)) {
+          const seen = new Set(
+            (Array.isArray(clientKb.examples) ? clientKb.examples : []).map((e: any) =>
+              String(e?.title || '').trim().toLowerCase()
+            )
+          );
+          const extraFromDb = dbKb.examples.filter(
+            (e: any) =>
+              e?.source !== 'manual' &&
+              !seen.has(String(e?.title || '').trim().toLowerCase())
+          );
+          return {
+            ...clientKb,
+            examples: [...(clientKb.examples || []), ...extraFromDb].slice(0, 65),
+            learnedPatternsSummary: dbKb.learnedPatternsSummary || clientKb.learnedPatternsSummary,
+            lastLearnedAt: dbKb.lastLearnedAt || clientKb.lastLearnedAt,
+          };
+        }
+        return clientKb;
+      })();
+
       const finalSettings = {
         ...(dbSettings || {}),
         ...(payload.settings || {}),
+        ...(mergedKb ? { aiKnowledgeBase: mergedKb } : {}),
         metaApps: targetMetaApps,
       };
 

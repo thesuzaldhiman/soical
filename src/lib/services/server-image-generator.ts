@@ -4,6 +4,7 @@ import path from 'path';
 import { SigTemplate } from '@/types';
 import { getMediaFromDb } from '@/lib/db/mysql';
 import { cleanHeadlineText } from '@/lib/utils/text-decoder';
+import { splitLinesWithHighlights } from '@/lib/utils/highlight-segments';
 
 export interface GenerateCardOptions {
   headline: string;
@@ -464,8 +465,11 @@ export async function generateServerCardImage(options: GenerateCardOptions): Pro
     startY = tBox.y + tBox.height - totalTextHeight + fontSize * 0.9 - 6;
   }
 
-  const headlineTspans = headlineLines
-    .map((line, idx) => {
+  const highlightColor = tBox.highlightColor || '#FBBF24';
+  const segmentedHeadlineLines = splitLinesWithHighlights(headlineLines, options.highlightPhrase);
+
+  const headlineTspans = segmentedHeadlineLines
+    .map((segments, idx) => {
       let xCoord = tBox.x;
       let anchor = 'start';
       if (tBox.alignment === 'center') {
@@ -475,9 +479,14 @@ export async function generateServerCardImage(options: GenerateCardOptions): Pro
         xCoord = tBox.x + tBox.width;
         anchor = 'end';
       }
-      return `<tspan x="${Math.round(xCoord)}" dy="${idx === 0 ? 0 : Math.round(lineHeight)}" text-anchor="${anchor}">${escapeXml(
-        line
-      )}</tspan>`;
+      const innerContent = segments
+        .map((seg) =>
+          seg.isHighlight
+            ? `<tspan fill="${escapeXml(highlightColor)}">${escapeXml(seg.text)}</tspan>`
+            : escapeXml(seg.text)
+        )
+        .join('');
+      return `<tspan x="${Math.round(xCoord)}" dy="${idx === 0 ? 0 : Math.round(lineHeight)}" text-anchor="${anchor}">${innerContent}</tspan>`;
     })
     .join('');
 
@@ -527,7 +536,7 @@ export async function generateServerCardImage(options: GenerateCardOptions): Pro
         }
       </style>
     </defs>
-    <text x="${Math.round(tBox.x)}" y="${Math.round(startY)}" class="headline-text">${headlineTspans}${subtitleTspans}</text>
+    <text x="${Math.round(tBox.x)}" y="${Math.round(startY)}" xml:space="preserve" class="headline-text">${headlineTspans}${subtitleTspans}</text>
   </svg>`;
 
   layers.push({

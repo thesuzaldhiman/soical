@@ -21,6 +21,7 @@ function getAspectRatioLabel(w: number, h: number): string {
 import {
   Film,
   Sparkles,
+  Highlighter,
   ArrowRight,
   Layers,
   Globe,
@@ -1011,7 +1012,7 @@ function ReelLiveMockupPreview({
 
 export default function ReelStudioPage() {
   const router = useRouter();
-  const { reelTemplates, saveReelTemplate, deleteReelTemplate } = useApp();
+  const { user, settings, reelTemplates, saveReelTemplate, deleteReelTemplate } = useApp();
 
   // Active top-level tab: 'templates' | 'editor' | 'motion' | 'generator'
   const [activeTab, setActiveTab] = useState<'templates' | 'editor' | 'motion' | 'generator'>('templates');
@@ -1156,6 +1157,67 @@ export default function ReelStudioPage() {
   const [generatedVideoUrl, setGeneratedVideoUrl] = useState<string | null>(null);
   const [generatedVideoSize, setGeneratedVideoSize] = useState<number | null>(null);
   const [lastRenderedCardUrl, setLastRenderedCardUrl] = useState<string | null>(null);
+  const [isAiReelWorking, setIsAiReelWorking] = useState(false);
+  const [aiReelError, setAiReelError] = useState<string | null>(null);
+  const [aiReelMeta, setAiReelMeta] = useState<{
+    title: string;
+    description: string;
+    hashtags: string[];
+    tags: string[];
+    fullCaption: string;
+  } | null>(null);
+
+  const handleAiOptimizeReel = async (fullPack: boolean) => {
+    if (!genHeadline.trim()) return;
+    setIsAiReelWorking(true);
+    setAiReelError(null);
+    try {
+      const res = await fetch('/api/ai/generate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(
+          fullPack
+            ? {
+                action: 'youtube_reel',
+                email: user?.email,
+                title: genHeadline,
+                isShort: true,
+                platform: 'youtube',
+                source: 'reel',
+              }
+            : {
+                action: 'highlight',
+                email: user?.email,
+                headline: genHeadline,
+                rewriteClickbait: false,
+                source: 'reel',
+              }
+        ),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) {
+        setAiReelError(data.error || 'AI generation failed.');
+        return;
+      }
+      if (data.highlightPhrase) {
+        setGenHighlight(data.highlightPhrase);
+      }
+      if (fullPack) {
+        if (data.title) setGenHeadline(data.title);
+        setAiReelMeta({
+          title: data.title || genHeadline,
+          description: data.description || '',
+          hashtags: Array.isArray(data.hashtags) ? data.hashtags : [],
+          tags: Array.isArray(data.tags) ? data.tags : [],
+          fullCaption: data.fullCaption || data.title || genHeadline,
+        });
+      }
+    } catch (err: unknown) {
+      setAiReelError(err instanceof Error ? err.message : 'Network error calling AI.');
+    } finally {
+      setIsAiReelWorking(false);
+    }
+  };
 
   // ── Reel Player State ──
   const reelVideoRef = useRef<HTMLVideoElement | null>(null);
@@ -1891,7 +1953,17 @@ export default function ReelStudioPage() {
   const handleSendToComposer = () => {
     if (!generatedVideoUrl) return;
     sessionStorage.setItem('sap_pending_composer_video', generatedVideoUrl);
-    sessionStorage.setItem('sap_pending_composer_text', genHeadline);
+    sessionStorage.setItem(
+      'sap_pending_composer_text',
+      aiReelMeta?.fullCaption || genHeadline
+    );
+    sessionStorage.setItem(
+      'sap_pending_composer_title',
+      aiReelMeta?.title || genHeadline
+    );
+    if (aiReelMeta?.tags?.length) {
+      sessionStorage.setItem('sap_pending_composer_tags', JSON.stringify(aiReelMeta.tags));
+    }
     router.push('/composer');
   };
 
@@ -3782,23 +3854,50 @@ export default function ReelStudioPage() {
 
               {/* Headline */}
               <div>
-                <label className="text-xs font-bold text-slate-700 block mb-1">
-                  Reel Headline (Hindi Title)
-                </label>
+                <div className="flex items-center justify-between gap-2 mb-1">
+                  <label className="text-xs font-bold text-slate-700 block">
+                    Reel / Shorts Headline
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => handleAiOptimizeReel(true)}
+                    disabled={isAiReelWorking || !genHeadline.trim()}
+                    title={
+                      settings?.geminiApiKey
+                        ? 'Generate Clickbait Shorts Title + Highlight + Description + Tags'
+                        : 'Add Gemini API Key in Settings → AI Studio'
+                    }
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-gradient-to-r from-indigo-600 to-rose-600 text-white text-[10px] font-bold hover:opacity-95 disabled:opacity-50 cursor-pointer"
+                  >
+                    <Sparkles className="w-3 h-3" />
+                    <span>{isAiReelWorking ? 'Generating...' : 'AI Shorts Title + Caption'}</span>
+                  </button>
+                </div>
                 <textarea
                   rows={3}
                   value={genHeadline}
                   onChange={(e) => setGenHeadline(e.target.value)}
-                  placeholder="Enter Hindi news headline..."
+                  placeholder="Enter headline in any language..."
                   className="w-full px-3 py-2 rounded-xl border border-[#EEF1F6] bg-[#F8F9FD] text-xs text-slate-900 font-semibold"
                 />
               </div>
 
               {/* Highlight Phrase */}
               <div>
-                <label className="text-xs font-bold text-slate-700 block mb-1">
-                  Highlight Phrase (Yellow / Gold Accent)
-                </label>
+                <div className="flex items-center justify-between gap-2 mb-1">
+                  <label className="text-xs font-bold text-slate-700 block">
+                    Highlight Phrase (Accent Color)
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => handleAiOptimizeReel(false)}
+                    disabled={isAiReelWorking || !genHeadline.trim()}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200 text-[10px] font-bold disabled:opacity-50 cursor-pointer"
+                  >
+                    <Highlighter className="w-3 h-3" />
+                    <span>AI Pick Keywords</span>
+                  </button>
+                </div>
                 <input
                   type="text"
                   value={genHighlight}
@@ -3806,7 +3905,58 @@ export default function ReelStudioPage() {
                   placeholder="Phrase to highlight..."
                   className="w-full px-3 py-2 rounded-xl border border-[#EEF1F6] bg-[#F8F9FD] text-xs text-slate-900"
                 />
+                {genHighlight.trim() && (
+                  <div className="mt-1.5 flex items-center gap-1.5 flex-wrap">
+                    <span className="text-[10px] font-bold text-slate-400">Preview:</span>
+                    <span
+                      className="px-2 py-0.5 rounded-md bg-slate-900 text-[10px] font-extrabold"
+                      style={{ color: tBox.highlightColor || '#FBBF24' }}
+                    >
+                      {genHighlight}
+                    </span>
+                  </div>
+                )}
+                {aiReelError && (
+                  <div className="mt-1.5 flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-rose-50 border border-rose-200 text-[10px] font-bold text-rose-700">
+                    <span>{aiReelError}</span>
+                    <Link href="/settings?tab=ai" className="underline shrink-0">
+                      AI Settings &rarr;
+                    </Link>
+                  </div>
+                )}
               </div>
+
+              {aiReelMeta && (
+                <div className="p-3 rounded-2xl bg-indigo-50/70 border border-indigo-200 space-y-2">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[11px] font-extrabold text-indigo-900">
+                      ✨ AI YouTube Shorts &amp; Reel Caption Pack
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => navigator.clipboard?.writeText(aiReelMeta.fullCaption)}
+                      className="text-[10px] font-bold text-indigo-700 hover:underline cursor-pointer"
+                    >
+                      Copy Caption
+                    </button>
+                  </div>
+                  <textarea
+                    rows={4}
+                    value={aiReelMeta.fullCaption}
+                    onChange={(e) =>
+                      setAiReelMeta((prev) =>
+                        prev ? { ...prev, fullCaption: e.target.value } : prev
+                      )
+                    }
+                    className="w-full px-2.5 py-1.5 rounded-xl border border-indigo-200 bg-white text-[11px] text-slate-800"
+                  />
+                  {aiReelMeta.tags.length > 0 && (
+                    <p className="text-[10px] text-indigo-800 font-semibold">
+                      Tags: {aiReelMeta.tags.join(', ')}
+                    </p>
+                  )}
+                </div>
+              )}
 
               {/* Featured Image */}
               <div>

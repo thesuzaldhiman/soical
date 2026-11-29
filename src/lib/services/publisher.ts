@@ -36,6 +36,7 @@ export interface DispatchOptions {
   isAiGenerated?: boolean;
   intervalMinSeconds?: number;
   intervalMaxSeconds?: number;
+  tags?: string[];
   targets: PublishTarget[];
 }
 
@@ -178,6 +179,7 @@ export async function dispatchToTargets(options: DispatchOptions): Promise<Targe
     injectImageAfterFirstParagraph = true,
     intervalMinSeconds = 0,
     intervalMaxSeconds = 0,
+    tags,
     targets = [],
   } = options;
 
@@ -932,12 +934,20 @@ export async function dispatchToTargets(options: DispatchOptions): Promise<Targe
 
           const ytTitle = (title || message.split('\n')[0] || 'New Video').slice(0, 100);
           const ytDescription = `${message}\n\n${commentText || ''}`.trim().slice(0, 5000);
+          const extractedHashtagTags = (message.match(/#[\p{L}\p{N}_]+/gu) || [])
+            .map((h) => h.replace(/^#/, ''))
+            .filter(Boolean);
+          const ytTags = Array.isArray(tags) && tags.length > 0
+            ? tags.map((t) => String(t).replace(/^#/, '').trim()).filter(Boolean).slice(0, 15)
+            : extractedHashtagTags.length > 0
+            ? Array.from(new Set(['Shorts', ...extractedHashtagTags])).slice(0, 15)
+            : ['Shorts', 'Video', 'News'];
 
           const metadata = {
             snippet: {
               title: ytTitle,
               description: ytDescription,
-              tags: ['Shorts', 'Video', 'News'],
+              tags: ytTags,
               categoryId: '25',
             },
             status: {

@@ -1077,6 +1077,26 @@ export const INITIAL_SETTINGS: AppSettings = {
   pageIntervalMaxSeconds: 0,
   telegramBotToken: '',
   openaiApiKey: '',
+  geminiApiKey: '',
+  geminiModel: 'gemini-2.5-flash',
+  aiAutoHighlightEnabled: true,
+  aiMultiPageRewriteEnabled: true,
+  aiKnowledgeBase: {
+    enabled: true,
+    autoLearnFromIncoming: true,
+    autoLearnFromAnalytics: true,
+    clickbaitLevel: 'balanced',
+    clickbaitPrompt:
+      'Create high-CTR, curiosity-driven viral headlines that stay truthful to the core news. Keep headlines punchy (7–14 words), match the exact input language/script, and create strong curiosity without fake death/hoax claims.',
+    imageHighlightPrompt:
+      'Pick 1 to 3 consecutive high-impact words, numbers, names, or shocking phrases verbatim from the headline to highlight in a contrasting color.',
+    youtubePrompt:
+      'Write an irresistible YouTube Shorts / Reel title (under 90 chars), engaging hook description, and trending niche hashtags matching the video language.',
+    customHashtagsPrompt:
+      'Generate 4 to 7 relevant, high-discovery hashtags matching the topic, region, and language.',
+    examples: [],
+    learnedPatternsSummary: '',
+  },
   sensitiveWords: DEFAULT_SENSITIVE_WORDS,
   cronSecretKey: 'sap_live_secret_k8f93a7d2b0e',
   webhookSecret: 'sap_whsec_908f0a9sdf8a0sd8f',

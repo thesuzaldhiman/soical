@@ -168,6 +168,7 @@ export interface PostResult {
   status: 'success' | 'failed' | 'draft' | 'scheduled';
   titleUsed?: string;
   subtitleUsed?: string;
+  highlightUsed?: string;
   mediaUrl?: string;
   externalPostId?: string;
   postUrl?: string;
@@ -434,6 +435,36 @@ export interface AutomationFeed {
   processedGuids?: string[]; // Deduplication history
   lastDispatchedTitle?: string;
   maxItemsPerRun?: number;
+  aiEnabled?: boolean;
+  aiPromptOverride?: string;
+  aiPerPageUniqueImages?: boolean;
+}
+
+export type AIKnowledgeSource = 'manual' | 'analytics' | 'webhook' | 'reel' | 'youtube';
+
+export interface AIKnowledgeExample {
+  id: string;
+  title: string;
+  language?: string;
+  category?: string;
+  source: AIKnowledgeSource;
+  score?: number;
+  createdAt: string;
+}
+
+export interface AIKnowledgeBase {
+  enabled: boolean;
+  autoLearnFromIncoming: boolean;
+  autoLearnFromAnalytics: boolean;
+  clickbaitPrompt: string;
+  clickbaitLevel: 'curiosity' | 'balanced' | 'viral_breaking';
+  imageHighlightPrompt?: string;
+  youtubePrompt?: string;
+  customHashtagsPrompt?: string;
+  examples: AIKnowledgeExample[];
+  learnedPatternsSummary?: string;
+  lastLearnedAt?: string;
+  updatedAt?: string;
 }
 
 export interface AppSettings {
@@ -460,6 +491,11 @@ export interface AppSettings {
   automationCommentTemplate?: string;
   telegramBotToken: string;
   openaiApiKey: string;
+  geminiApiKey?: string;
+  geminiModel?: string;
+  aiAutoHighlightEnabled?: boolean;
+  aiMultiPageRewriteEnabled?: boolean;
+  aiKnowledgeBase?: AIKnowledgeBase;
   sensitiveWords: string[];
   cronSecretKey: string;
   webhookSecret: string;
@@ -485,6 +521,8 @@ export interface YouTubeSyncRule {
   includeDescription: boolean;
   customHashtags?: string;
   linkInComment?: boolean;
+  aiOptimizeCaption?: boolean;
+  aiPromptOverride?: string;
   publishMode: YouTubePublishMode;
   processedVideoIds: string[];
   lastTestVideoIndex?: number;

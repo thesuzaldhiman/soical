@@ -1,13 +1,18 @@
 import fs from 'fs';
 import path from 'path';
 import { getDbPool } from '@/lib/db/mysql';
-import { YouTubeSyncRule, YouTubeSyncLog, SocialPage, Post } from '@/types';
+import { AppSettings, YouTubeSyncRule, YouTubeSyncLog, SocialPage, Post } from '@/types';
 import {
   fetchChannelLatestVideos,
   checkIfVideoIsShort,
   downloadYouTubeVideo,
 } from './server-youtube-downloader';
 import { dispatchToTargets, PublishTarget } from './publisher';
+import {
+  mergeKnowledgeBase,
+  optimizeYouTubeAndReelMetadataWithAI,
+  recordLearnedTitlesToKnowledgeBase,
+} from './gemini-ai';
 
 function parseJsonSafe<T>(val: unknown, fallback: T): T {
   if (!val) return fallback;
@@ -49,6 +54,68 @@ export function buildVideoCaption(
   return parts.join('\n');
 }
 
+/**
+ * Optimizes incoming YouTube video/Short title, caption, hashtags & SEO tags using the user's Gemini API key.
+ * Falls back cleanly to standard template formatting when AI key is not set or disabled on the rule.
+ */
+async function buildSmartVideoCopy(
+  rawTitle: string,
+  rawDescription: string,
+  isShort: boolean,
+  rule: YouTubeSyncRule,
+  userSettings: Partial<AppSettings>,
+  userEmail: string
+): Promise<{ title: string; caption: string; tags: string[] }> {
+  const fallbackCaption = buildVideoCaption(rawTitle, rawDescription, rule);
+  const apiKey = (userSettings.geminiApiKey || '').trim();
+  if (!apiKey || rule.aiOptimizeCaption === false) {
+    return { title: rawTitle, caption: fallbackCaption, tags: ['Shorts', 'Video', 'News'] };
+  }
+
+  try {
+    const kb = mergeKnowledgeBase(userSettings.aiKnowledgeBase);
+    const aiMeta = await optimizeYouTubeAndReelMetadataWithAI({
+      apiKey,
+      model: userSettings.geminiModel,
+      rawTitle,
+      description: rule.includeDescription ? rawDescription : '',
+      isShort,
+      platform: 'all',
+      customHashtags: rule.customHashtags,
+      knowledgeBase: kb,
+      rulePromptOverride: rule.aiPromptOverride,
+    });
+
+    if (kb.autoLearnFromIncoming && userEmail) {
+      recordLearnedTitlesToKnowledgeBase(userEmail, [
+        { title: rawTitle, source: 'youtube', language: aiMeta.language },
+        { title: aiMeta.title, source: 'youtube', language: aiMeta.language },
+      ]).catch(() => {});
+    }
+
+    // Preserve user customHashtags if not already included
+    let finalCaption = aiMeta.fullCaption;
+    if (rule.customHashtags && rule.customHashtags.trim()) {
+      const extraTags = rule.customHashtags
+        .split(/\s+/)
+        .map((t) => t.trim())
+        .filter((t) => t && !finalCaption.toLowerCase().includes(t.toLowerCase()));
+      if (extraTags.length > 0) {
+        finalCaption = `${finalCaption} ${extraTags.join(' ')}`.trim();
+      }
+    }
+
+    return {
+      title: aiMeta.title || rawTitle,
+      caption: finalCaption || fallbackCaption,
+      tags: aiMeta.tags || ['Shorts', 'Video', 'News'],
+    };
+  } catch (err) {
+    console.warn('[YouTube Sync] AI copy optimization fallback:', err);
+    return { title: rawTitle, caption: fallbackCaption, tags: ['Shorts', 'Video', 'News'] };
+  }
+}
+
 export interface SyncExecutionResult {
   ruleId: string;
   ruleName: string;
@@ -88,9 +155,9 @@ export async function processYouTubeSyncRule(
     return result;
   }
 
-  // 1. Fetch user's pages, posts, and rules from DB
+  // 1. Fetch user's pages, posts, rules, and settings from DB
   const [userRows] = await pool.query<any[]>(
-    'SELECT pages, posts, youtube_rules, youtube_logs FROM app_user_data WHERE email = ? LIMIT 1',
+    'SELECT pages, posts, youtube_rules, youtube_logs, settings FROM app_user_data WHERE email = ? LIMIT 1',
     [userEmail]
   );
 
@@ -102,6 +169,7 @@ export async function processYouTubeSyncRule(
   const userPosts: Post[] = parseJsonSafe(userRows[0].posts, []);
   const allUserRules: YouTubeSyncRule[] = parseJsonSafe(userRows[0].youtube_rules, []);
   const allUserLogs: YouTubeSyncLog[] = parseJsonSafe(userRows[0].youtube_logs, []);
+  const userSettings: Partial<AppSettings> = parseJsonSafe(userRows[0].settings, {});
 
   // Filter matching destination pages
   const destinationPages = userPages.filter((p) => rule.targetPageIds.includes(p.id));
@@ -174,8 +242,17 @@ export async function processYouTubeSyncRule(
       syncLog.downloadedFilePath = dlResult.localFilePath;
       syncLog.fileSizeBytes = dlResult.fileSizeBytes;
 
-      // Step B: Build Caption & Comment
-      const captionText = buildVideoCaption(video.title, video.description, rule);
+      // Step B: Build Caption, AI Title, Tags & Comment
+      const smartCopy = await buildSmartVideoCopy(
+        video.title,
+        video.description,
+        isShort,
+        rule,
+        userSettings,
+        userEmail
+      );
+      const captionText = smartCopy.caption;
+      const finalVideoTitle = smartCopy.title;
       const firstComment = rule.linkInComment ? `Original Source: ${video.watchUrl}` : undefined;
 
       // Step C: Dispatch or Save Draft
@@ -191,15 +268,16 @@ export async function processYouTubeSyncRule(
         }));
 
         console.log(
-          `[YouTube Sync] Publishing "${video.title}" live to ${publishTargets.length} page(s)...`
+          `[YouTube Sync] Publishing "${finalVideoTitle}" live to ${publishTargets.length} page(s)...`
         );
 
         const dispatchResults = await dispatchToTargets({
           postType: 'video',
-          title: video.title,
+          title: finalVideoTitle,
           message: captionText,
           mediaUrl: dlResult.publicUrl,
           commentText: firstComment,
+          tags: smartCopy.tags,
           targets: publishTargets as PublishTarget[],
         });
 
@@ -220,7 +298,7 @@ export async function processYouTubeSyncRule(
           id: `post_yt_${video.id}_${Date.now()}`,
           workspaceId: 'ws_default',
           postType: 'video',
-          title: video.title,
+          title: finalVideoTitle,
           message: captionText,
           mediaUrl: dlResult.publicUrl,
           pageIds: destinationPages.map((dp) => dp.id),
@@ -241,13 +319,13 @@ export async function processYouTubeSyncRule(
         userPosts.unshift(newPostRecord);
       } else {
         // 'save_as_draft' mode: Create a draft post in Post Library for manual review & approval
-        console.log(`[YouTube Sync] Saving "${video.title}" as draft in Post Library...`);
+        console.log(`[YouTube Sync] Saving "${finalVideoTitle}" as draft in Post Library...`);
 
         const newDraftPost: Post = {
           id: `draft_yt_${video.id}_${Date.now()}`,
           workspaceId: 'ws_default',
           postType: 'video',
-          title: `[YouTube] ${video.title}`,
+          title: `[YouTube] ${finalVideoTitle}`,
           message: captionText,
           mediaUrl: dlResult.publicUrl,
           pageIds: destinationPages.map((dp) => dp.id),
@@ -401,7 +479,7 @@ export async function executeYouTubeRuleTestPost(
 
   // 1. Fetch user data
   const [userRows] = await pool.query<any[]>(
-    'SELECT pages, posts, youtube_rules, youtube_logs FROM app_user_data WHERE email = ? LIMIT 1',
+    'SELECT pages, posts, youtube_rules, youtube_logs, settings FROM app_user_data WHERE email = ? LIMIT 1',
     [userEmail]
   );
 
@@ -413,6 +491,7 @@ export async function executeYouTubeRuleTestPost(
   const userPosts: Post[] = parseJsonSafe(userRows[0].posts, []);
   const allUserRules: YouTubeSyncRule[] = parseJsonSafe(userRows[0].youtube_rules, []);
   const allUserLogs: YouTubeSyncLog[] = parseJsonSafe(userRows[0].youtube_logs, []);
+  const userSettings: Partial<AppSettings> = parseJsonSafe(userRows[0].settings, {});
 
   const rule = allUserRules.find((r) => r.id === ruleId);
   if (!rule) {
@@ -508,13 +587,21 @@ export async function executeYouTubeRuleTestPost(
     `yt_test_${rule.id}_${cleanId}_${Date.now()}`
   );
 
-  // Step 6: Format caption & comment
-  const captionText = buildVideoCaption(chosenVideo.title, chosenVideo.description, rule);
+  // Step 6: Format smart AI caption & title
+  const smartCopy = await buildSmartVideoCopy(
+    chosenVideo.title,
+    chosenVideo.description,
+    chosenVideo.isShort,
+    rule,
+    userSettings,
+    userEmail
+  );
+  const captionText = smartCopy.caption;
 
   // Step 7: Create Draft Entry in Post Library (Do NOT publish directly to Facebook right now)
   const draftPostId = `post_yt_${chosenVideo.id}_${Date.now()}`;
   console.log(
-    `[YouTube Test Post] Saving "${chosenVideo.title}" directly to Post Library as Draft (ID: ${draftPostId})...`
+    `[YouTube Test Post] Saving "${smartCopy.title}" directly to Post Library as Draft (ID: ${draftPostId})...`
   );
 
   const targetsInfo = destinationPages.map((dp) => ({
@@ -528,7 +615,7 @@ export async function executeYouTubeRuleTestPost(
     id: draftPostId,
     workspaceId: 'ws_default',
     postType: 'video',
-    title: chosenVideo.title,
+    title: smartCopy.title,
     message: captionText,
     mediaUrl: dlResult.publicUrl,
     thumbnailUrl: chosenVideo.thumbnailUrl,

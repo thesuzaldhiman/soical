@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { generateServerVideoReel } from '@/lib/services/server-video-generator';
 import { generateServerCardImage, generateServerCardFrameLayer } from '@/lib/services/server-image-generator';
+import { extractHighlightKeywordsWithAI, resolveUserAiConfig } from '@/lib/services/gemini-ai';
 import { VideoMotionEffect, VideoOverlayType } from '@/types';
 
 export const maxDuration = 120;
@@ -41,13 +42,31 @@ export async function POST(request: NextRequest) {
     const resolvedFeaturedUrl = featuredImageUrl || template?.templateImageUrl;
     const resolvedFeaturedBox = featuredImageBox || template?.featuredImageBox;
 
+    let finalHighlightPhrase = typeof highlightPhrase === 'string' ? highlightPhrase.trim() : '';
+    if (!finalHighlightPhrase && headline && (!finalFrameOverlayBase64 || !finalImageBase64) && template) {
+      try {
+        const aiConfig = await resolveUserAiConfig(body.email, request);
+        if (aiConfig.apiKey && aiConfig.settings.aiAutoHighlightEnabled !== false) {
+          const aiRes = await extractHighlightKeywordsWithAI({
+            apiKey: aiConfig.apiKey,
+            model: aiConfig.model,
+            headline,
+            knowledgeBase: aiConfig.knowledgeBase,
+          });
+          if (aiRes.highlightPhrase) finalHighlightPhrase = aiRes.highlightPhrase;
+        }
+      } catch (aiErr) {
+        console.warn('[API Video Generate] AI highlight fallback notice:', aiErr);
+      }
+    }
+
     // Auto-generate stable Frame+Text overlay layer on server if client didn't pass one
     if (!finalFrameOverlayBase64 && template) {
       try {
         finalFrameOverlayBase64 = await generateServerCardFrameLayer({
           template,
           headline: headline || template.name || 'Breaking News',
-          highlightPhrase,
+          highlightPhrase: finalHighlightPhrase || undefined,
           featuredImageUrl: resolvedFeaturedUrl,
         });
       } catch (frameErr) {
@@ -62,7 +81,7 @@ export async function POST(request: NextRequest) {
           finalImageBase64 = await generateServerCardImage({
             template,
             headline: headline || template.name || 'Breaking News',
-            highlightPhrase,
+            highlightPhrase: finalHighlightPhrase || undefined,
             featuredImageUrl: resolvedFeaturedUrl,
           });
         } catch (cardErr) {

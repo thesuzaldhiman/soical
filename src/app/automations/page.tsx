@@ -120,6 +120,9 @@ function AutomationsContent() {
     'ai_image' | 'featured_image' | 'link_card' | 'text_only' | 'ai_reel' | 'image_and_reel'
   >('ai_image');
   const [enableMultiTitle, setEnableMultiTitle] = useState<boolean>(true);
+  const [aiEnabled, setAiEnabled] = useState<boolean>(true);
+  const [aiPerPageUniqueImages, setAiPerPageUniqueImages] = useState<boolean>(true);
+  const [aiPromptOverride, setAiPromptOverride] = useState<string>('');
 
   const activeWpAccount = React.useMemo(() => {
     if (selectedWpAccountId) {
@@ -304,6 +307,9 @@ function AutomationsContent() {
       (auto.sigTemplateId && (reelTemplates.some((r) => r.id === auto.sigTemplateId) || String(auto.sigTemplateId).startsWith('tmpl_reel')));
     setDispatchFormat(isReelRule ? 'ai_reel' : (auto.format || (auto.autoGenerateImage ? 'ai_image' : 'featured_image')));
     setEnableMultiTitle(auto.enableMultiTitle !== false);
+    setAiEnabled(auto.aiEnabled !== false);
+    setAiPerPageUniqueImages(auto.aiPerPageUniqueImages !== false);
+    setAiPromptOverride(auto.aiPromptOverride || '');
     setTargetCategory(auto.targetCategoryId || categories[0]?.id || '');
     setSelectedPageIds(auto.targetPageIds || pages.map((p) => p.id));
     setIntervalMinutes(auto.intervalMinutes || 15);
@@ -374,6 +380,9 @@ function AutomationsContent() {
           targetPageIds: selectedPageIds.length > 0 ? selectedPageIds : undefined,
           format: dispatchFormat,
           enableMultiTitle,
+          aiEnabled,
+          aiPerPageUniqueImages,
+          aiPromptOverride: aiPromptOverride.trim() || undefined,
           intervalMinutes: 0,
           autoGenerateImage: isAiVisual,
           sigTemplateId: isAiVisual ? effectiveTemplateId : undefined,
@@ -399,6 +408,9 @@ function AutomationsContent() {
           targetPageIds: selectedPageIds.length > 0 ? selectedPageIds : undefined,
           format: dispatchFormat,
           enableMultiTitle,
+          aiEnabled,
+          aiPerPageUniqueImages,
+          aiPromptOverride: aiPromptOverride.trim() || undefined,
           isActive: true,
           intervalMinutes: 0,
           autoGenerateImage: isAiVisual,
@@ -437,6 +449,9 @@ function AutomationsContent() {
         intervalMinutes: Number(intervalMinutes) || 15,
         autoGenerateImage,
         sigTemplateId: selectedSigTemplateId,
+        aiEnabled,
+        aiPerPageUniqueImages,
+        aiPromptOverride: aiPromptOverride.trim() || undefined,
         linkInComment,
         postStatus,
         publishingMode: postStatus,
@@ -459,6 +474,9 @@ function AutomationsContent() {
         intervalMinutes: Number(intervalMinutes) || 15,
         autoGenerateImage,
         sigTemplateId: selectedSigTemplateId,
+        aiEnabled,
+        aiPerPageUniqueImages,
+        aiPromptOverride: aiPromptOverride.trim() || undefined,
         linkInComment,
         postStatus,
         publishingMode: postStatus,
@@ -570,10 +588,14 @@ function AutomationsContent() {
       );
 
       // 3. Pre-generate composite card images using template (SIG) if enabled!
+      // When per-user Gemini AI is configured & enabled on this rule, let the server generate
+      // unique titles + unique highlighted images per target page instead of 1 shared client image.
       const generatedMediaMap: Record<string, string> = {};
       const shouldGenerateImages = auto.autoGenerateImage ?? true;
+      const shouldUseServerAiPerPage =
+        Boolean(settings?.geminiApiKey?.trim()) && auto.aiEnabled !== false;
 
-      if (shouldGenerateImages && newItems.length > 0 && offscreenCanvasRef.current) {
+      if (shouldGenerateImages && !shouldUseServerAiPerPage && newItems.length > 0 && offscreenCanvasRef.current) {
         setDispatchStatusNote('🎨 Rendering branded template news cards with Featured Image & Title Box...');
         const templateToUse =
           sigTemplates.find((t) => t.id === auto.sigTemplateId) ||
@@ -618,6 +640,10 @@ function AutomationsContent() {
           postStatus: auto.postStatus || 'published',
           scrapeMissingImages: true,
           scrapeFullArticle: true,
+          autoGenerateImage: shouldGenerateImages,
+          sigTemplateId: auto.sigTemplateId,
+          aiEnabled: auto.aiEnabled !== false,
+          aiPromptOverride: auto.aiPromptOverride,
           generatedMediaMap,
         }),
       });
@@ -1602,10 +1628,57 @@ function AutomationsContent() {
                             🔀 Distribute Multi-Titles (One Title Per Page)
                           </span>
                           <p className="text-[10px] text-slate-500">
-                            WordPress plugin ke Title box se per-line title fetch karke har page ko alag title assign karega (Page 1 ko Title 1, Page 2 ko Title 2).
+                            WordPress plugin ke Title box se per-line title fetch karke har page ko alag title assign karega (ya Gemini AI se automatic unique clickbait titles banayega).
                           </p>
                         </div>
                       </label>
+
+                      <label className="flex items-start gap-2.5 cursor-pointer select-none">
+                        <input
+                          type="checkbox"
+                          checked={aiEnabled}
+                          onChange={(e) => setAiEnabled(e.target.checked)}
+                          className="w-4 h-4 rounded text-indigo-600 mt-0.5 cursor-pointer"
+                        />
+                        <div>
+                          <span className="font-bold text-xs text-slate-900">
+                            ✨ Gemini AI Smart Rewrite, Highlight &amp; Unique Hashtags
+                          </span>
+                          <p className="text-[10px] text-slate-500">
+                            {settings?.geminiApiKey?.trim()
+                              ? 'Your Gemini API Key is connected: auto-generates unique clickbait titles, highlighted card keywords, captions & hashtags per page in matching news language.'
+                              : 'Connect your Google Gemini API key in Settings → AI Studio to unlock auto-highlighting & per-page clickbait rewrites.'}
+                          </p>
+                        </div>
+                      </label>
+
+                      {aiEnabled && (
+                        <div className="pl-6 space-y-2">
+                          <label className="flex items-center gap-2 cursor-pointer select-none">
+                            <input
+                              type="checkbox"
+                              checked={aiPerPageUniqueImages}
+                              onChange={(e) => setAiPerPageUniqueImages(e.target.checked)}
+                              className="w-3.5 h-3.5 rounded text-indigo-600 cursor-pointer"
+                            />
+                            <span className="text-[11px] font-semibold text-slate-700">
+                              Generate separate card/reel image for each page&apos;s unique title &amp; highlight keyword
+                            </span>
+                          </label>
+                          <div>
+                            <label className="text-[10px] font-bold text-slate-600 block mb-1">
+                              Rule-Specific AI Clickbait Prompt Override (Optional — uses Knowledge Base if blank)
+                            </label>
+                            <textarea
+                              rows={2}
+                              value={aiPromptOverride}
+                              onChange={(e) => setAiPromptOverride(e.target.value)}
+                              placeholder="Optional: e.g. Focus on local Himachal curiosity hooks & bold breaking numbers..."
+                              className="w-full px-3 py-1.5 rounded-xl border border-slate-200 bg-white text-[11px] text-slate-800 focus:outline-none focus:border-indigo-400"
+                            />
+                          </div>
+                        </div>
+                      )}
 
                       <label className="flex items-start gap-2.5 cursor-pointer select-none">
                         <input
