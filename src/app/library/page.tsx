@@ -19,11 +19,14 @@ import {
   ExternalLink,
   ChevronDown,
   ChevronUp,
+  ChevronLeft,
+  ChevronRight,
   MessageSquare,
   Play,
   X,
   Copy,
   RotateCw,
+  RotateCcw,
   Send,
   Heart,
   ThumbsUp,
@@ -34,12 +37,15 @@ import {
   Image as ImageIcon,
   Video as VideoIcon,
   FileText,
+  Link2,
   LayoutList,
   LayoutGrid,
   Check,
   Calendar,
   Eye,
   Sparkles,
+  SlidersHorizontal,
+  ArrowUpDown,
 } from 'lucide-react';
 import { SocialIcon } from '@/components/ui/SocialIcon';
 
@@ -81,9 +87,19 @@ function LibraryContent() {
 
   const [activeTab, setActiveTab] = useState<'all' | PostStatus>(initialStatus);
   const [platformFilter, setPlatformFilter] = useState<'all' | 'facebook' | Platform>(initialPlatform);
+  const [pageFilter, setPageFilter] = useState<string>('all');
+  const [formatFilter, setFormatFilter] = useState<'all' | 'image' | 'video' | 'link' | 'text'>('all');
+  const [sourceFilter, setSourceFilter] = useState<'all' | 'wordpress_auto' | 'youtube_sync' | 'mcp' | 'manual'>('all');
+  const [datePreset, setDatePreset] = useState<'all' | 'today' | 'yesterday' | '7d' | 'month' | 'custom'>('all');
+  const [customStartDate, setCustomStartDate] = useState<string>('');
+  const [customEndDate, setCustomEndDate] = useState<string>('');
+  const [sortBy, setSortBy] = useState<'newest' | 'oldest' | 'scheduled_soonest'>('newest');
+  const [currentPage, setCurrentPage] = useState<number>(1);
+  const [showAdvancedFilters, setShowAdvancedFilters] = useState<boolean>(true);
   const [searchQuery, setSearchQuery] = useState(initialSearch);
   const [viewMode, setViewMode] = useState<'list' | 'grid'>('list');
   const [isRefreshingCloud, setIsRefreshingCloud] = useState<boolean>(false);
+  const [isBulkRetrying, setIsBulkRetrying] = useState<boolean>(false);
 
   // Slide-over Drawer / Inspector State
   const [selectedPost, setSelectedPost] = useState<Post | null>(null);
@@ -295,19 +311,151 @@ function LibraryContent() {
     return null;
   };
 
-  // Filter posts
+  // Source detector helper
+  const getPostSource = useCallback((post: Post): 'wordpress_auto' | 'youtube_sync' | 'mcp' | 'manual' => {
+    const id = (post.id || '').toLowerCase();
+    if (id.startsWith('post_wp_')) return 'wordpress_auto';
+    if (id.includes('ytsync') || id.includes('yt_sync') || id.startsWith('post_yt_')) return 'youtube_sync';
+    if (id.startsWith('pst_mcp_') || id.includes('mcp')) return 'mcp';
+    return 'manual';
+  }, []);
+
+  // Local YYYY-MM-DD key helper for reliable date filtering
+  const toLocalDateKey = useCallback((dateInput: string | Date): string | null => {
+    const d = typeof dateInput === 'string' ? new Date(dateInput) : dateInput;
+    if (isNaN(d.getTime())) return null;
+    const yyyy = d.getFullYear();
+    const mm = String(d.getMonth() + 1).padStart(2, '0');
+    const dd = String(d.getDate()).padStart(2, '0');
+    return `${yyyy}-${mm}-${dd}`;
+  }, []);
+
+  const getEffectivePostIso = useCallback((post: Post): string => {
+    if (post.status === 'scheduled' && post.scheduledAt) return post.scheduledAt;
+    if (post.status === 'published' && post.publishedAt) return post.publishedAt;
+    return post.createdAt || post.updatedAt || '';
+  }, []);
+
+  // Available pages dropdown options (scoped to selected platform if not 'all')
+  const availableFilterPages = useMemo(() => {
+    return pages.filter((p) =>
+      platformFilter === 'all' ? true : (p.platform || '').toLowerCase() === platformFilter
+    );
+  }, [pages, platformFilter]);
+
+  // Reset pageFilter when platformFilter changes if chosen page no longer matches
+  useEffect(() => {
+    if (pageFilter !== 'all') {
+      const stillValid = availableFilterPages.some((p) => p.id === pageFilter || p.pageId === pageFilter);
+      if (!stillValid) setPageFilter('all');
+    }
+  }, [platformFilter, pageFilter, availableFilterPages]);
+
+  // Compute active date bounds for presets
+  const resolvedDateRange = useMemo(() => {
+    const now = new Date();
+    const todayKey = toLocalDateKey(now) || '';
+    if (datePreset === 'today') {
+      return { start: todayKey, end: todayKey };
+    }
+    if (datePreset === 'yesterday') {
+      const y = new Date(now);
+      y.setDate(y.getDate() - 1);
+      const yKey = toLocalDateKey(y) || '';
+      return { start: yKey, end: yKey };
+    }
+    if (datePreset === '7d') {
+      const s = new Date(now);
+      s.setDate(s.getDate() - 6);
+      return { start: toLocalDateKey(s) || '', end: todayKey };
+    }
+    if (datePreset === 'month') {
+      const mStart = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-01`;
+      return { start: mStart, end: todayKey };
+    }
+    if (datePreset === 'custom') {
+      return { start: customStartDate, end: customEndDate };
+    }
+    return { start: '', end: '' };
+  }, [datePreset, customStartDate, customEndDate, toLocalDateKey]);
+
+  const activeFiltersCount = useMemo(() => {
+    let count = 0;
+    if (platformFilter !== 'all') count++;
+    if (pageFilter !== 'all') count++;
+    if (formatFilter !== 'all') count++;
+    if (sourceFilter !== 'all') count++;
+    if (datePreset !== 'all') count++;
+    if (searchQuery.trim()) count++;
+    return count;
+  }, [platformFilter, pageFilter, formatFilter, sourceFilter, datePreset, searchQuery]);
+
+  const clearAllFilters = () => {
+    setActiveTab('all');
+    setPlatformFilter('all');
+    setPageFilter('all');
+    setFormatFilter('all');
+    setSourceFilter('all');
+    setDatePreset('all');
+    setCustomStartDate('');
+    setCustomEndDate('');
+    setSortBy('newest');
+    setSearchQuery('');
+    setCurrentPage(1);
+  };
+
+  // Filter & sort posts
   const filteredPosts = useMemo(() => {
-    return posts.filter((post) => {
+    const filtered = posts.filter((post) => {
       const matchesTab = activeTab === 'all' || post.status === activeTab;
+
       const matchesPlatform =
         platformFilter === 'all'
           ? true
           : post.pageIds.some((pid) => {
-              const page = pages.find((p) => p.id === pid);
+              const page = pages.find((p) => p.id === pid || p.pageId === pid);
               return (page?.platform || '').toLowerCase() === platformFilter;
             }) ||
             post.results.some((r) => (r.platform || '').toLowerCase() === platformFilter) ||
             (platformFilter === 'facebook' && post.pageIds.some((pid) => String(pid).toLowerCase().includes('fb')));
+
+      const matchesPage =
+        pageFilter === 'all'
+          ? true
+          : (() => {
+              const selectedPageObj = pages.find((p) => p.id === pageFilter || p.pageId === pageFilter);
+              return (
+                post.pageIds.some(
+                  (pid) =>
+                    pid === pageFilter ||
+                    (selectedPageObj && (pid === selectedPageObj.id || pid === selectedPageObj.pageId))
+                ) ||
+                post.results.some(
+                  (r) =>
+                    r.pageId === pageFilter ||
+                    (selectedPageObj && (r.pageId === selectedPageObj.id || r.pageId === selectedPageObj.pageId))
+                )
+              );
+            })();
+
+      const matchesFormat =
+        formatFilter === 'all'
+          ? true
+          : (post.postType || 'text').toLowerCase() === formatFilter;
+
+      const matchesSource =
+        sourceFilter === 'all' ? true : getPostSource(post) === sourceFilter;
+
+      let matchesDate = true;
+      if (datePreset !== 'all' && (resolvedDateRange.start || resolvedDateRange.end)) {
+        const postDateKey = toLocalDateKey(getEffectivePostIso(post));
+        if (!postDateKey) {
+          matchesDate = false;
+        } else {
+          if (resolvedDateRange.start && postDateKey < resolvedDateRange.start) matchesDate = false;
+          if (resolvedDateRange.end && postDateKey > resolvedDateRange.end) matchesDate = false;
+        }
+      }
 
       const q = searchQuery.toLowerCase().trim();
       const matchesSearch =
@@ -316,18 +464,63 @@ function LibraryContent() {
         (post.title || '').toLowerCase().includes(q) ||
         post.postType.toLowerCase().includes(q) ||
         post.pageIds.some((pid) => {
-          const page = pages.find((p) => p.id === pid);
+          const page = pages.find((p) => p.id === pid || p.pageId === pid);
           return page?.name.toLowerCase().includes(q);
         });
 
-      return matchesTab && matchesPlatform && matchesSearch;
+      return (
+        matchesTab &&
+        matchesPlatform &&
+        matchesPage &&
+        matchesFormat &&
+        matchesSource &&
+        matchesDate &&
+        matchesSearch
+      );
     });
-  }, [posts, activeTab, platformFilter, searchQuery, pages]);
 
-  // Clear selected posts when switching tabs or platform filter
+    // Sort results
+    return [...filtered].sort((a, b) => {
+      if (sortBy === 'scheduled_soonest') {
+        const aTime = new Date(a.scheduledAt || a.createdAt || 0).getTime();
+        const bTime = new Date(b.scheduledAt || b.createdAt || 0).getTime();
+        return aTime - bTime;
+      }
+      const aTime = new Date(getEffectivePostIso(a) || a.createdAt || 0).getTime();
+      const bTime = new Date(getEffectivePostIso(b) || b.createdAt || 0).getTime();
+      return sortBy === 'oldest' ? aTime - bTime : bTime - aTime;
+    });
+  }, [
+    posts,
+    activeTab,
+    platformFilter,
+    pageFilter,
+    formatFilter,
+    sourceFilter,
+    datePreset,
+    resolvedDateRange,
+    sortBy,
+    searchQuery,
+    pages,
+    getPostSource,
+    getEffectivePostIso,
+    toLocalDateKey,
+  ]);
+
+  // Pagination (24 items per page — fits both List and 3-column Grid cleanly)
+  const PAGE_SIZE = 24;
+  const totalPages = Math.max(1, Math.ceil(filteredPosts.length / PAGE_SIZE));
+  const safeCurrentPage = Math.min(currentPage, totalPages);
+  const paginatedPosts = useMemo(() => {
+    const start = (safeCurrentPage - 1) * PAGE_SIZE;
+    return filteredPosts.slice(start, start + PAGE_SIZE);
+  }, [filteredPosts, safeCurrentPage]);
+
+  // Reset pagination & selections whenever filters change
   useEffect(() => {
+    setCurrentPage(1);
     setSelectedPostIds(new Set());
-  }, [activeTab, platformFilter]);
+  }, [activeTab, platformFilter, pageFilter, formatFilter, sourceFilter, datePreset, customStartDate, customEndDate, searchQuery, sortBy]);
 
   const isAllSelected = useMemo(() => {
     if (filteredPosts.length === 0) return false;
@@ -388,6 +581,28 @@ function LibraryContent() {
     }
   };
 
+  const handleBulkRetryFailed = async () => {
+    const selectedFailed = filteredPosts.filter(
+      (p) => selectedPostIds.has(p.id) && p.status === 'failed'
+    );
+    if (selectedFailed.length === 0) return;
+    setIsBulkRetrying(true);
+    let retried = 0;
+    try {
+      for (const p of selectedFailed) {
+        await retryPost(p.id);
+        retried++;
+      }
+      setActionSuccessMessage(`Retried ${retried} failed post${retried > 1 ? 's' : ''}.`);
+      setSelectedPostIds(new Set());
+      setTimeout(() => setActionSuccessMessage(null), 5000);
+    } catch (err) {
+      console.error('Bulk retry failed:', err);
+    } finally {
+      setIsBulkRetrying(false);
+    }
+  };
+
   const tabCounts = {
     all: posts.length,
     scheduled: posts.filter((p) => p.status === 'scheduled').length,
@@ -396,11 +611,35 @@ function LibraryContent() {
     draft: posts.filter((p) => p.status === 'draft').length,
   };
 
-  const fbCount = posts.filter(
-    (p) =>
-      p.pageIds.some((pid) => pages.find((page) => page.id === pid)?.platform === 'facebook') ||
-      p.results.some((r) => r.platform === 'facebook')
-  ).length;
+  const countByPlatform = (plat: string) =>
+    posts.filter(
+      (p) =>
+        p.pageIds.some((pid) => {
+          const pg = pages.find((page) => page.id === pid || page.pageId === pid);
+          return (pg?.platform || '').toLowerCase() === plat;
+        }) || p.results.some((r) => (r.platform || '').toLowerCase() === plat)
+    ).length;
+
+  const fbCount = countByPlatform('facebook');
+  const igCount = countByPlatform('instagram');
+  const ytCount = countByPlatform('youtube');
+  const wpCount = countByPlatform('wordpress');
+  const tgCount = countByPlatform('telegram');
+
+  const formatCounts = useMemo(
+    () => ({
+      image: posts.filter((p) => (p.postType || '').toLowerCase() === 'image').length,
+      video: posts.filter((p) => (p.postType || '').toLowerCase() === 'video').length,
+      link: posts.filter((p) => (p.postType || '').toLowerCase() === 'link').length,
+      text: posts.filter((p) => (p.postType || '').toLowerCase() === 'text').length,
+    }),
+    [posts]
+  );
+
+  const selectedFailedCount = useMemo(
+    () => filteredPosts.filter((p) => selectedPostIds.has(p.id) && p.status === 'failed').length,
+    [filteredPosts, selectedPostIds]
+  );
 
   const statusBadge = (status: PostStatus) => {
     switch (status) {
@@ -547,6 +786,26 @@ function LibraryContent() {
               </button>
             </div>
 
+            {/* Advanced Filters Toggle */}
+            <button
+              type="button"
+              onClick={() => setShowAdvancedFilters(!showAdvancedFilters)}
+              className={`px-2.5 py-1.5 rounded-xl border text-xs font-bold flex items-center gap-1.5 shadow-2xs transition-all cursor-pointer shrink-0 ${
+                showAdvancedFilters || activeFiltersCount > 0
+                  ? 'bg-slate-900 text-white border-slate-900'
+                  : 'bg-white hover:bg-slate-50 text-slate-700 border-[#EEF1F6]'
+              }`}
+              title="Toggle Page, Format, Date & Source filters"
+            >
+              <SlidersHorizontal className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">Filters</span>
+              {activeFiltersCount > 0 && (
+                <span className="px-1.5 py-0.2 rounded-full bg-[#FF007A] text-white text-[10px] font-extrabold">
+                  {activeFiltersCount}
+                </span>
+              )}
+            </button>
+
             {/* Sync from Database Button */}
             <button
               type="button"
@@ -561,11 +820,12 @@ function LibraryContent() {
           </div>
         </div>
 
-        {/* Platform Quick Filter Row */}
-        <div className="pt-2 border-t border-[#EEF1F6] flex items-center justify-between gap-2 flex-wrap">
+        {/* Platform & Format Quick Filter Row */}
+        <div className="pt-2.5 border-t border-[#EEF1F6] flex flex-col lg:flex-row lg:items-center justify-between gap-2.5">
+          {/* Platforms */}
           <div className="flex items-center gap-2 flex-wrap">
-            <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">
-              Filter by Platform:
+            <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider shrink-0">
+              Platform:
             </span>
             <div className="inline-flex items-center gap-1 p-0.5 rounded-xl bg-[#F8F9FD] border border-[#EEF1F6] text-xs font-bold flex-wrap">
               <button
@@ -593,6 +853,30 @@ function LibraryContent() {
               </button>
               <button
                 type="button"
+                onClick={() => setPlatformFilter('instagram')}
+                className={`px-2.5 py-1 rounded-lg transition-all flex items-center gap-1.5 cursor-pointer ${
+                  platformFilter === 'instagram'
+                    ? 'bg-gradient-to-r from-pink-600 to-purple-600 text-white shadow-2xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                <SocialIcon platform="instagram" className="w-3 h-3 rounded-xs" />
+                <span>Instagram{igCount > 0 ? ` (${igCount})` : ''}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setPlatformFilter('youtube')}
+                className={`px-2.5 py-1 rounded-lg transition-all flex items-center gap-1.5 cursor-pointer ${
+                  platformFilter === 'youtube'
+                    ? 'bg-red-600 text-white shadow-2xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                <SocialIcon platform="youtube" className="w-3 h-3 rounded-xs" />
+                <span>YouTube{ytCount > 0 ? ` (${ytCount})` : ''}</span>
+              </button>
+              <button
+                type="button"
                 onClick={() => setPlatformFilter('wordpress')}
                 className={`px-2.5 py-1 rounded-lg transition-all flex items-center gap-1.5 cursor-pointer ${
                   platformFilter === 'wordpress'
@@ -601,7 +885,7 @@ function LibraryContent() {
                 }`}
               >
                 <SocialIcon platform="wordpress" className="w-3 h-3 rounded-xs" />
-                <span>WordPress</span>
+                <span>WordPress{wpCount > 0 ? ` (${wpCount})` : ''}</span>
               </button>
               <button
                 type="button"
@@ -613,13 +897,276 @@ function LibraryContent() {
                 }`}
               >
                 <SocialIcon platform="telegram" className="w-3 h-3 rounded-xs" />
-                <span>Telegram</span>
+                <span>Telegram{tgCount > 0 ? ` (${tgCount})` : ''}</span>
               </button>
             </div>
           </div>
 
-          <span className="text-[11px] text-slate-400 font-medium">
-            Showing {filteredPosts.length} posts • Click any post to inspect details &amp; comments
+          {/* Format Pills */}
+          <div className="flex items-center gap-2 flex-wrap">
+            <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider shrink-0">
+              Format:
+            </span>
+            <div className="inline-flex items-center gap-1 p-0.5 rounded-xl bg-[#F8F9FD] border border-[#EEF1F6] text-xs font-bold flex-wrap">
+              <button
+                type="button"
+                onClick={() => setFormatFilter('all')}
+                className={`px-2.5 py-1 rounded-lg transition-all cursor-pointer ${
+                  formatFilter === 'all'
+                    ? 'bg-slate-900 text-white shadow-2xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                All
+              </button>
+              <button
+                type="button"
+                onClick={() => setFormatFilter('image')}
+                className={`px-2.5 py-1 rounded-lg transition-all flex items-center gap-1 cursor-pointer ${
+                  formatFilter === 'image'
+                    ? 'bg-indigo-600 text-white shadow-2xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                <ImageIcon className="w-3 h-3" />
+                <span>Photo ({formatCounts.image})</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setFormatFilter('video')}
+                className={`px-2.5 py-1 rounded-lg transition-all flex items-center gap-1 cursor-pointer ${
+                  formatFilter === 'video'
+                    ? 'bg-[#FF007A] text-white shadow-2xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                <VideoIcon className="w-3 h-3" />
+                <span>Reel / Video ({formatCounts.video})</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setFormatFilter('link')}
+                className={`px-2.5 py-1 rounded-lg transition-all flex items-center gap-1 cursor-pointer ${
+                  formatFilter === 'link'
+                    ? 'bg-emerald-600 text-white shadow-2xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                <Link2 className="w-3 h-3" />
+                <span>Link ({formatCounts.link})</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setFormatFilter('text')}
+                className={`px-2.5 py-1 rounded-lg transition-all flex items-center gap-1 cursor-pointer ${
+                  formatFilter === 'text'
+                    ? 'bg-amber-600 text-white shadow-2xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                <FileText className="w-3 h-3" />
+                <span>Text ({formatCounts.text})</span>
+              </button>
+            </div>
+          </div>
+        </div>
+
+        {/* Advanced Row: Page Selector, Source, Date Range & Sort */}
+        {showAdvancedFilters && (
+          <div className="pt-2.5 border-t border-[#EEF1F6] grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5 animate-fade-in">
+            {/* Particular Page / Site Selector */}
+            <div>
+              <label className="text-[10px] font-bold text-slate-400 uppercase tracking-wider block mb-1">
+                Particular Page / Site
+              </label>
+              <select
+                value={pageFilter}
+                onChange={(e) => setPageFilter(e.target.value)}
+                className="w-full px-3 py-1.5 rounded-xl border border-[#EEF1F6] bg-[#F8F9FD] text-xs font-bold text-slate-800 focus:outline-none focus:border-[#FF007A] cursor-pointer"
+              >
+                <option value="all">All Pages &amp; Sites ({availableFilterPages.length})</option>
+                {availableFilterPages.map((pg) => (
+                  <option key={pg.id} value={pg.id}>
+                    [{pg.platform.toUpperCase()}] {pg.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            {/* Source / Origin Filter */}
+            <div>
+              <label className="text-[10px] font-bold text-slate-400 uppercase tracking-wider block mb-1">
+                Post Origin / Source
+              </label>
+              <select
+                value={sourceFilter}
+                onChange={(e) => setSourceFilter(e.target.value as any)}
+                className="w-full px-3 py-1.5 rounded-xl border border-[#EEF1F6] bg-[#F8F9FD] text-xs font-bold text-slate-800 focus:outline-none focus:border-[#FF007A] cursor-pointer"
+              >
+                <option value="all">All Sources</option>
+                <option value="wordpress_auto">🌐 WordPress Automation</option>
+                <option value="youtube_sync">▶️ YouTube Sync (YT → FB)</option>
+                <option value="mcp">🤖 MCP / AI API</option>
+                <option value="manual">✍️ Manual / Composer / Bulk</option>
+              </select>
+            </div>
+
+            {/* Date Preset Filter */}
+            <div>
+              <label className="text-[10px] font-bold text-slate-400 uppercase tracking-wider block mb-1">
+                Date Filter
+              </label>
+              <div className="flex items-center gap-1.5">
+                <select
+                  value={datePreset}
+                  onChange={(e) => setDatePreset(e.target.value as any)}
+                  className="w-full px-3 py-1.5 rounded-xl border border-[#EEF1F6] bg-[#F8F9FD] text-xs font-bold text-slate-800 focus:outline-none focus:border-[#FF007A] cursor-pointer"
+                >
+                  <option value="all">All Dates</option>
+                  <option value="today">📅 Today</option>
+                  <option value="yesterday">📅 Yesterday</option>
+                  <option value="7d">📅 Last 7 Days</option>
+                  <option value="month">📅 This Month</option>
+                  <option value="custom">🗓️ Custom Date / Range</option>
+                </select>
+              </div>
+            </div>
+
+            {/* Sort By */}
+            <div>
+              <label className="text-[10px] font-bold text-slate-400 uppercase tracking-wider block mb-1 flex items-center gap-1">
+                <ArrowUpDown className="w-3 h-3" />
+                <span>Sort Order</span>
+              </label>
+              <select
+                value={sortBy}
+                onChange={(e) => setSortBy(e.target.value as any)}
+                className="w-full px-3 py-1.5 rounded-xl border border-[#EEF1F6] bg-[#F8F9FD] text-xs font-bold text-slate-800 focus:outline-none focus:border-[#FF007A] cursor-pointer"
+              >
+                <option value="newest">⬇️ Newest First</option>
+                <option value="oldest">⬆️ Oldest First</option>
+                <option value="scheduled_soonest">⏰ Scheduled Soonest First</option>
+              </select>
+            </div>
+
+            {/* Custom Date Range Inputs (when 'custom' selected) */}
+            {datePreset === 'custom' && (
+              <div className="col-span-full flex flex-wrap items-center gap-2.5 p-2.5 rounded-xl bg-[#F8F9FD] border border-[#EEF1F6]">
+                <span className="text-[11px] font-bold text-slate-600 flex items-center gap-1">
+                  <Calendar className="w-3.5 h-3.5 text-[#FF007A]" />
+                  <span>Select Date Range:</span>
+                </span>
+                <div className="flex items-center gap-1.5">
+                  <span className="text-[10px] font-bold text-slate-400">From</span>
+                  <input
+                    type="date"
+                    value={customStartDate}
+                    onChange={(e) => setCustomStartDate(e.target.value)}
+                    className="px-2.5 py-1 rounded-lg border border-slate-200 bg-white text-xs font-semibold text-slate-800 focus:outline-none focus:border-[#FF007A]"
+                  />
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <span className="text-[10px] font-bold text-slate-400">To</span>
+                  <input
+                    type="date"
+                    value={customEndDate}
+                    onChange={(e) => setCustomEndDate(e.target.value)}
+                    className="px-2.5 py-1 rounded-lg border border-slate-200 bg-white text-xs font-semibold text-slate-800 focus:outline-none focus:border-[#FF007A]"
+                  />
+                </div>
+                {customStartDate && !customEndDate && (
+                  <button
+                    type="button"
+                    onClick={() => setCustomEndDate(customStartDate)}
+                    className="text-[11px] font-bold text-blue-600 hover:underline cursor-pointer"
+                  >
+                    Single Day Only
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Active Filter Summary Chips & Result Counter */}
+        <div className="pt-2 border-t border-[#EEF1F6] flex items-center justify-between gap-2 flex-wrap">
+          <div className="flex items-center gap-1.5 flex-wrap">
+            <span className="text-[11px] text-slate-500 font-bold">
+              Showing {filteredPosts.length === 0 ? 0 : (safeCurrentPage - 1) * PAGE_SIZE + 1}–
+              {Math.min(safeCurrentPage * PAGE_SIZE, filteredPosts.length)} of {filteredPosts.length} filtered posts
+              {filteredPosts.length !== posts.length ? ` (Total: ${posts.length})` : ''}
+            </span>
+
+            {platformFilter !== 'all' && (
+              <button
+                type="button"
+                onClick={() => setPlatformFilter('all')}
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-blue-50 text-blue-700 border border-blue-200 text-[10px] font-bold hover:bg-blue-100 cursor-pointer"
+              >
+                <span>Platform: {platformFilter}</span>
+                <X className="w-2.5 h-2.5" />
+              </button>
+            )}
+            {pageFilter !== 'all' && (
+              <button
+                type="button"
+                onClick={() => setPageFilter('all')}
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-700 border border-indigo-200 text-[10px] font-bold hover:bg-indigo-100 cursor-pointer"
+              >
+                <span>Page: {pages.find((p) => p.id === pageFilter)?.name || pageFilter}</span>
+                <X className="w-2.5 h-2.5" />
+              </button>
+            )}
+            {formatFilter !== 'all' && (
+              <button
+                type="button"
+                onClick={() => setFormatFilter('all')}
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-pink-50 text-pink-700 border border-pink-200 text-[10px] font-bold hover:bg-pink-100 cursor-pointer"
+              >
+                <span>Format: {formatFilter === 'video' ? 'Reel / Video' : formatFilter}</span>
+                <X className="w-2.5 h-2.5" />
+              </button>
+            )}
+            {sourceFilter !== 'all' && (
+              <button
+                type="button"
+                onClick={() => setSourceFilter('all')}
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-50 text-amber-800 border border-amber-200 text-[10px] font-bold hover:bg-amber-100 cursor-pointer"
+              >
+                <span>Source: {sourceFilter.replace('_', ' ')}</span>
+                <X className="w-2.5 h-2.5" />
+              </button>
+            )}
+            {datePreset !== 'all' && (
+              <button
+                type="button"
+                onClick={() => {
+                  setDatePreset('all');
+                  setCustomStartDate('');
+                  setCustomEndDate('');
+                }}
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 text-[10px] font-bold hover:bg-emerald-100 cursor-pointer"
+              >
+                <span>
+                  Date: {datePreset === 'custom' ? `${resolvedDateRange.start || '...'} to ${resolvedDateRange.end || '...'}` : datePreset}
+                </span>
+                <X className="w-2.5 h-2.5" />
+              </button>
+            )}
+            {activeFiltersCount > 0 && (
+              <button
+                type="button"
+                onClick={clearAllFilters}
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-slate-100 text-slate-700 hover:bg-slate-200 text-[10px] font-bold cursor-pointer"
+              >
+                <RotateCcw className="w-2.5 h-2.5" />
+                <span>Clear All</span>
+              </button>
+            )}
+          </div>
+
+          <span className="text-[11px] text-slate-400 font-medium hidden sm:inline">
+            Click any post to inspect details &amp; comments
           </span>
         </div>
 
@@ -658,12 +1205,12 @@ function LibraryContent() {
               </span>
             ) : (
               <span className="text-[11px] text-slate-400 font-medium hidden sm:inline">
-                Click Select All or tick individual posts to delete from Library
+                Click Select All or tick individual posts for bulk actions
               </span>
             )}
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 flex-wrap">
             {selectedPostIds.size > 0 && (
               <button
                 type="button"
@@ -671,6 +1218,18 @@ function LibraryContent() {
                 className="text-xs font-bold text-slate-500 hover:text-slate-800 px-2.5 py-1.5 rounded-xl hover:bg-slate-100 transition-colors cursor-pointer"
               >
                 Clear
+              </button>
+            )}
+
+            {selectedFailedCount > 0 && (
+              <button
+                type="button"
+                onClick={handleBulkRetryFailed}
+                disabled={isBulkRetrying}
+                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-amber-500 hover:bg-amber-600 text-white text-xs font-bold transition-all shadow-xs cursor-pointer disabled:opacity-50"
+              >
+                <Repeat className={`w-3.5 h-3.5 ${isBulkRetrying ? 'animate-spin' : ''}`} />
+                <span>{isBulkRetrying ? 'Retrying...' : `Retry Failed (${selectedFailedCount})`}</span>
               </button>
             )}
 
@@ -701,9 +1260,19 @@ function LibraryContent() {
           <Layers className="w-10 h-10 text-slate-300 mx-auto mb-2" />
           <h3 className="font-bold text-slate-700 text-sm">No posts found</h3>
           <p className="text-xs text-slate-400 max-w-sm mx-auto">
-            There are no posts matching your current tab ({activeTab}) or search query.
+            There are no posts matching your selected filters or search query.
           </p>
-          <div className="pt-2">
+          <div className="pt-2 flex items-center justify-center gap-2">
+            {activeFiltersCount > 0 && (
+              <button
+                type="button"
+                onClick={clearAllFilters}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-bold transition-all cursor-pointer"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                <span>Reset All Filters</span>
+              </button>
+            )}
             <Link
               href="/composer"
               className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-slate-900 hover:bg-black text-white text-xs font-bold transition-all shadow-xs"
@@ -717,7 +1286,7 @@ function LibraryContent() {
         /* GRID VIEW                                                                 */
         /* ========================================================================= */
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4.5">
-          {filteredPosts.map((post) => {
+          {paginatedPosts.map((post) => {
             const isApproving = approvingPostId === post.id;
             const perf = getPostPerf(post);
             const isSelected = selectedPostIds.has(post.id);
@@ -935,7 +1504,7 @@ function LibraryContent() {
         /* LIST VIEW (Vertical Detailed Rows)                                       */
         /* ========================================================================= */
         <div className="space-y-3">
-          {filteredPosts.map((post) => {
+          {paginatedPosts.map((post) => {
             const isApproving = approvingPostId === post.id;
             const perf = getPostPerf(post);
             const isSelected = selectedPostIds.has(post.id);
@@ -1204,6 +1773,72 @@ function LibraryContent() {
               </div>
             );
           })}
+        </div>
+      )}
+
+      {/* ========================================================================= */}
+      {/* PAGINATION CONTROLS                                                       */}
+      {/* ========================================================================= */}
+      {filteredPosts.length > PAGE_SIZE && (
+        <div className="bg-white rounded-2xl border border-[#EEF1F6] px-4 py-3 flex flex-col sm:flex-row items-center justify-between gap-3 shadow-2xs">
+          <span className="text-xs font-bold text-slate-500">
+            Page {safeCurrentPage} of {totalPages} • Showing {(safeCurrentPage - 1) * PAGE_SIZE + 1}–
+            {Math.min(safeCurrentPage * PAGE_SIZE, filteredPosts.length)} of {filteredPosts.length} posts
+          </span>
+
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              disabled={safeCurrentPage <= 1}
+              onClick={() => {
+                setCurrentPage((p) => Math.max(1, p - 1));
+                window.scrollTo({ top: 0, behavior: 'smooth' });
+              }}
+              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-xs font-bold text-slate-700 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+            >
+              <ChevronLeft className="w-3.5 h-3.5" />
+              <span>Prev</span>
+            </button>
+
+            {Array.from({ length: totalPages }, (_, idx) => idx + 1)
+              .filter((p) => p === 1 || p === totalPages || Math.abs(p - safeCurrentPage) <= 1)
+              .map((pageNum, idx, arr) => {
+                const prev = arr[idx - 1];
+                const showDots = prev && pageNum - prev > 1;
+                return (
+                  <React.Fragment key={pageNum}>
+                    {showDots && <span className="px-1.5 text-xs text-slate-400 font-bold">…</span>}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setCurrentPage(pageNum);
+                        window.scrollTo({ top: 0, behavior: 'smooth' });
+                      }}
+                      className={`w-8 h-8 rounded-xl text-xs font-extrabold transition-all cursor-pointer ${
+                        pageNum === safeCurrentPage
+                          ? 'bg-slate-900 text-white shadow-xs'
+                          : 'bg-[#F8F9FD] text-slate-600 hover:bg-slate-200 border border-[#EEF1F6]'
+                      }`}
+                    >
+                      {pageNum}
+                    </button>
+                  </React.Fragment>
+                );
+              })}
+
+            <button
+              type="button"
+              disabled={safeCurrentPage >= totalPages}
+              onClick={() => {
+                setCurrentPage((p) => Math.min(totalPages, p + 1));
+                window.scrollTo({ top: 0, behavior: 'smooth' });
+              }}
+              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-xs font-bold text-slate-700 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+            >
+              <span>Next</span>
+              <ChevronRight className="w-3.5 h-3.5" />
+            </button>
+          </div>
         </div>
       )}
 
