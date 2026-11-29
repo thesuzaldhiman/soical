@@ -336,6 +336,12 @@ function LibraryContent() {
     return post.createdAt || post.updatedAt || '';
   }, []);
 
+  const isVideoUrl = useCallback((url?: string): boolean => {
+    if (!url) return false;
+    const lower = url.toLowerCase().split('?')[0];
+    return lower.endsWith('.mp4') || lower.endsWith('.webm') || lower.endsWith('.mov') || lower.endsWith('.m4v');
+  }, []);
+
   // Available pages dropdown options (scoped to selected platform if not 'all')
   const availableFilterPages = useMemo(() => {
     return pages.filter((p) =>
@@ -820,154 +826,162 @@ function LibraryContent() {
           </div>
         </div>
 
-        {/* Platform & Format Quick Filter Row */}
+        {/* Platform (Icon + Count Only) & Format Quick Filter Row */}
         <div className="pt-2.5 border-t border-[#EEF1F6] flex flex-col lg:flex-row lg:items-center justify-between gap-2.5">
-          {/* Platforms */}
-          <div className="flex items-center gap-2 flex-wrap">
-            <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider shrink-0">
-              Platform:
-            </span>
-            <div className="inline-flex items-center gap-1 p-0.5 rounded-xl bg-[#F8F9FD] border border-[#EEF1F6] text-xs font-bold flex-wrap">
-              <button
-                type="button"
-                onClick={() => setPlatformFilter('all')}
-                className={`px-2.5 py-1 rounded-lg transition-all cursor-pointer ${
-                  platformFilter === 'all'
-                    ? 'bg-slate-900 text-white shadow-2xs'
-                    : 'text-slate-600 hover:text-slate-900'
-                }`}
-              >
-                All ({posts.length})
-              </button>
-              <button
-                type="button"
-                onClick={() => setPlatformFilter('facebook')}
-                className={`px-2.5 py-1 rounded-lg transition-all flex items-center gap-1.5 cursor-pointer ${
-                  platformFilter === 'facebook'
-                    ? 'bg-blue-600 text-white shadow-2xs'
-                    : 'text-slate-600 hover:text-slate-900'
-                }`}
-              >
-                <SocialIcon platform="facebook" className="w-3 h-3 rounded-xs" />
-                <span>Facebook ({fbCount})</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setPlatformFilter('instagram')}
-                className={`px-2.5 py-1 rounded-lg transition-all flex items-center gap-1.5 cursor-pointer ${
-                  platformFilter === 'instagram'
-                    ? 'bg-gradient-to-r from-pink-600 to-purple-600 text-white shadow-2xs'
-                    : 'text-slate-600 hover:text-slate-900'
-                }`}
-              >
-                <SocialIcon platform="instagram" className="w-3 h-3 rounded-xs" />
-                <span>Instagram{igCount > 0 ? ` (${igCount})` : ''}</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setPlatformFilter('youtube')}
-                className={`px-2.5 py-1 rounded-lg transition-all flex items-center gap-1.5 cursor-pointer ${
-                  platformFilter === 'youtube'
-                    ? 'bg-red-600 text-white shadow-2xs'
-                    : 'text-slate-600 hover:text-slate-900'
-                }`}
-              >
-                <SocialIcon platform="youtube" className="w-3 h-3 rounded-xs" />
-                <span>YouTube{ytCount > 0 ? ` (${ytCount})` : ''}</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setPlatformFilter('wordpress')}
-                className={`px-2.5 py-1 rounded-lg transition-all flex items-center gap-1.5 cursor-pointer ${
-                  platformFilter === 'wordpress'
-                    ? 'bg-slate-800 text-white shadow-2xs'
-                    : 'text-slate-600 hover:text-slate-900'
-                }`}
-              >
-                <SocialIcon platform="wordpress" className="w-3 h-3 rounded-xs" />
-                <span>WordPress{wpCount > 0 ? ` (${wpCount})` : ''}</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setPlatformFilter('telegram')}
-                className={`px-2.5 py-1 rounded-lg transition-all flex items-center gap-1.5 cursor-pointer ${
-                  platformFilter === 'telegram'
-                    ? 'bg-sky-600 text-white shadow-2xs'
-                    : 'text-slate-600 hover:text-slate-900'
-                }`}
-              >
-                <SocialIcon platform="telegram" className="w-3 h-3 rounded-xs" />
-                <span>Telegram{tgCount > 0 ? ` (${tgCount})` : ''}</span>
-              </button>
-            </div>
+          {/* Compact Icon-Only Platform Pills */}
+          <div className="inline-flex items-center gap-1 p-1 rounded-xl bg-[#F8F9FD] border border-[#EEF1F6] text-xs font-bold flex-wrap self-start">
+            <button
+              type="button"
+              onClick={() => setPlatformFilter('all')}
+              title="All Platforms"
+              className={`px-2.5 py-1 rounded-lg transition-all cursor-pointer flex items-center gap-1 ${
+                platformFilter === 'all'
+                  ? 'bg-slate-900 text-white shadow-2xs'
+                  : 'text-slate-600 hover:bg-white hover:text-slate-900'
+              }`}
+            >
+              <span>All</span>
+              <span className={`text-[10px] px-1.5 py-0.2 rounded-full ${platformFilter === 'all' ? 'bg-white/20 text-white' : 'bg-slate-200/80 text-slate-700'}`}>
+                {posts.length}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setPlatformFilter('facebook')}
+              title="Facebook"
+              className={`px-2.5 py-1 rounded-lg transition-all flex items-center gap-1.5 cursor-pointer ${
+                platformFilter === 'facebook'
+                  ? 'bg-blue-600 text-white shadow-2xs'
+                  : 'text-slate-700 hover:bg-white'
+              }`}
+            >
+              <SocialIcon platform="facebook" className="w-3.5 h-3.5 rounded-xs" />
+              <span className="text-[11px] font-extrabold">{fbCount}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setPlatformFilter('instagram')}
+              title="Instagram"
+              className={`px-2.5 py-1 rounded-lg transition-all flex items-center gap-1.5 cursor-pointer ${
+                platformFilter === 'instagram'
+                  ? 'bg-gradient-to-r from-pink-600 to-purple-600 text-white shadow-2xs'
+                  : 'text-slate-700 hover:bg-white'
+              }`}
+            >
+              <SocialIcon platform="instagram" className="w-3.5 h-3.5 rounded-xs" />
+              <span className="text-[11px] font-extrabold">{igCount}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setPlatformFilter('youtube')}
+              title="YouTube"
+              className={`px-2.5 py-1 rounded-lg transition-all flex items-center gap-1.5 cursor-pointer ${
+                platformFilter === 'youtube'
+                  ? 'bg-red-600 text-white shadow-2xs'
+                  : 'text-slate-700 hover:bg-white'
+              }`}
+            >
+              <SocialIcon platform="youtube" className="w-3.5 h-3.5 rounded-xs" />
+              <span className="text-[11px] font-extrabold">{ytCount}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setPlatformFilter('wordpress')}
+              title="WordPress"
+              className={`px-2.5 py-1 rounded-lg transition-all flex items-center gap-1.5 cursor-pointer ${
+                platformFilter === 'wordpress'
+                  ? 'bg-slate-800 text-white shadow-2xs'
+                  : 'text-slate-700 hover:bg-white'
+              }`}
+            >
+              <SocialIcon platform="wordpress" className="w-3.5 h-3.5 rounded-xs" />
+              <span className="text-[11px] font-extrabold">{wpCount}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setPlatformFilter('telegram')}
+              title="Telegram"
+              className={`px-2.5 py-1 rounded-lg transition-all flex items-center gap-1.5 cursor-pointer ${
+                platformFilter === 'telegram'
+                  ? 'bg-sky-600 text-white shadow-2xs'
+                  : 'text-slate-700 hover:bg-white'
+              }`}
+            >
+              <SocialIcon platform="telegram" className="w-3.5 h-3.5 rounded-xs" />
+              <span className="text-[11px] font-extrabold">{tgCount}</span>
+            </button>
           </div>
 
-          {/* Format Pills */}
-          <div className="flex items-center gap-2 flex-wrap">
-            <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider shrink-0">
-              Format:
-            </span>
-            <div className="inline-flex items-center gap-1 p-0.5 rounded-xl bg-[#F8F9FD] border border-[#EEF1F6] text-xs font-bold flex-wrap">
-              <button
-                type="button"
-                onClick={() => setFormatFilter('all')}
-                className={`px-2.5 py-1 rounded-lg transition-all cursor-pointer ${
-                  formatFilter === 'all'
-                    ? 'bg-slate-900 text-white shadow-2xs'
-                    : 'text-slate-600 hover:text-slate-900'
-                }`}
-              >
-                All
-              </button>
-              <button
-                type="button"
-                onClick={() => setFormatFilter('image')}
-                className={`px-2.5 py-1 rounded-lg transition-all flex items-center gap-1 cursor-pointer ${
-                  formatFilter === 'image'
-                    ? 'bg-indigo-600 text-white shadow-2xs'
-                    : 'text-slate-600 hover:text-slate-900'
-                }`}
-              >
-                <ImageIcon className="w-3 h-3" />
-                <span>Photo ({formatCounts.image})</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setFormatFilter('video')}
-                className={`px-2.5 py-1 rounded-lg transition-all flex items-center gap-1 cursor-pointer ${
-                  formatFilter === 'video'
-                    ? 'bg-[#FF007A] text-white shadow-2xs'
-                    : 'text-slate-600 hover:text-slate-900'
-                }`}
-              >
-                <VideoIcon className="w-3 h-3" />
-                <span>Reel / Video ({formatCounts.video})</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setFormatFilter('link')}
-                className={`px-2.5 py-1 rounded-lg transition-all flex items-center gap-1 cursor-pointer ${
-                  formatFilter === 'link'
-                    ? 'bg-emerald-600 text-white shadow-2xs'
-                    : 'text-slate-600 hover:text-slate-900'
-                }`}
-              >
-                <Link2 className="w-3 h-3" />
-                <span>Link ({formatCounts.link})</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setFormatFilter('text')}
-                className={`px-2.5 py-1 rounded-lg transition-all flex items-center gap-1 cursor-pointer ${
-                  formatFilter === 'text'
-                    ? 'bg-amber-600 text-white shadow-2xs'
-                    : 'text-slate-600 hover:text-slate-900'
-                }`}
-              >
-                <FileText className="w-3 h-3" />
-                <span>Text ({formatCounts.text})</span>
-              </button>
-            </div>
+          {/* Compact Format Segmented Pills */}
+          <div className="inline-flex items-center gap-1 p-1 rounded-xl bg-[#F8F9FD] border border-[#EEF1F6] text-xs font-bold flex-wrap self-start lg:self-auto">
+            <button
+              type="button"
+              onClick={() => setFormatFilter('all')}
+              className={`px-2.5 py-1 rounded-lg transition-all cursor-pointer ${
+                formatFilter === 'all'
+                  ? 'bg-slate-900 text-white shadow-2xs'
+                  : 'text-slate-600 hover:bg-white hover:text-slate-900'
+              }`}
+            >
+              All Types
+            </button>
+            <button
+              type="button"
+              onClick={() => setFormatFilter('image')}
+              className={`px-2.5 py-1 rounded-lg transition-all flex items-center gap-1.5 cursor-pointer ${
+                formatFilter === 'image'
+                  ? 'bg-indigo-600 text-white shadow-2xs'
+                  : 'text-slate-600 hover:bg-white hover:text-slate-900'
+              }`}
+            >
+              <ImageIcon className="w-3.5 h-3.5" />
+              <span>Photo</span>
+              <span className="opacity-75 text-[10px]">{formatCounts.image}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setFormatFilter('video')}
+              className={`px-2.5 py-1 rounded-lg transition-all flex items-center gap-1.5 cursor-pointer ${
+                formatFilter === 'video'
+                  ? 'bg-[#FF007A] text-white shadow-2xs'
+                  : 'text-slate-600 hover:bg-white hover:text-slate-900'
+              }`}
+            >
+              <VideoIcon className="w-3.5 h-3.5" />
+              <span>Reel</span>
+              <span className="opacity-75 text-[10px]">{formatCounts.video}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setFormatFilter('link')}
+              className={`px-2.5 py-1 rounded-lg transition-all flex items-center gap-1.5 cursor-pointer ${
+                formatFilter === 'link'
+                  ? 'bg-emerald-600 text-white shadow-2xs'
+                  : 'text-slate-600 hover:bg-white hover:text-slate-900'
+              }`}
+            >
+              <Link2 className="w-3.5 h-3.5" />
+              <span>Link</span>
+              <span className="opacity-75 text-[10px]">{formatCounts.link}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setFormatFilter('text')}
+              className={`px-2.5 py-1 rounded-lg transition-all flex items-center gap-1.5 cursor-pointer ${
+                formatFilter === 'text'
+                  ? 'bg-amber-600 text-white shadow-2xs'
+                  : 'text-slate-600 hover:bg-white hover:text-slate-900'
+              }`}
+            >
+              <FileText className="w-3.5 h-3.5" />
+              <span>Text</span>
+              <span className="opacity-75 text-[10px]">{formatCounts.text}</span>
+            </button>
           </div>
         </div>
 
@@ -1305,26 +1319,50 @@ function LibraryContent() {
                   {/* Media Thumbnail Container */}
                   <div className="relative aspect-video w-full bg-slate-950 flex items-center justify-center overflow-hidden border-b border-slate-100">
                     {post.mediaUrl || post.thumbnailUrl ? (
-                      <>
-                        {/* eslint-disable-next-line @next/next/no-img-element */}
-                        <img
-                          src={post.postType === 'video' ? (post.thumbnailUrl || post.mediaUrl) : (post.mediaUrl || post.thumbnailUrl)}
-                          alt="Post preview"
-                          onError={(e) => {
-                            if (post.thumbnailUrl && e.currentTarget.src !== post.thumbnailUrl) {
-                              e.currentTarget.src = post.thumbnailUrl;
-                            }
-                          }}
-                          className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
-                        />
-                        {post.postType === 'video' && (
-                          <div className="absolute inset-0 bg-black/40 flex items-center justify-center">
-                            <div className="w-10 h-10 rounded-full bg-black/60 backdrop-blur-xs border border-white/40 flex items-center justify-center text-white shadow-md">
-                              <Play className="w-4 h-4 fill-white ml-0.5" />
-                            </div>
-                          </div>
-                        )}
-                      </>
+                      (() => {
+                        const isVideo = post.postType === 'video' || isVideoUrl(post.mediaUrl);
+                        const imageThumb =
+                          post.thumbnailUrl && !isVideoUrl(post.thumbnailUrl)
+                            ? post.thumbnailUrl
+                            : post.featuredImageUrl && !isVideoUrl(post.featuredImageUrl)
+                            ? post.featuredImageUrl
+                            : null;
+                        const videoSrc = post.mediaUrl || post.thumbnailUrl || '';
+                        const previewSrc = imageThumb || post.mediaUrl || post.thumbnailUrl || '';
+
+                        return (
+                          <>
+                            {isVideo && !imageThumb && videoSrc ? (
+                              <video
+                                src={videoSrc.includes('#') ? videoSrc : `${videoSrc}#t=0.1`}
+                                muted
+                                playsInline
+                                preload="metadata"
+                                className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
+                              />
+                            ) : (
+                              /* eslint-disable-next-line @next/next/no-img-element */
+                              <img
+                                src={previewSrc}
+                                alt="Post preview"
+                                onError={(e) => {
+                                  if (post.thumbnailUrl && !isVideoUrl(post.thumbnailUrl) && e.currentTarget.src !== post.thumbnailUrl) {
+                                    e.currentTarget.src = post.thumbnailUrl;
+                                  }
+                                }}
+                                className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
+                              />
+                            )}
+                            {isVideo && (
+                              <div className="absolute inset-0 bg-black/25 group-hover:bg-black/35 transition-colors flex items-center justify-center pointer-events-none">
+                                <div className="w-10 h-10 rounded-full bg-black/65 backdrop-blur-xs border border-white/40 flex items-center justify-center text-white shadow-md">
+                                  <Play className="w-4 h-4 fill-white ml-0.5" />
+                                </div>
+                              </div>
+                            )}
+                          </>
+                        );
+                      })()
                     ) : (
                       <div className="flex flex-col items-center justify-center text-slate-400 p-4">
                         <FileText className="w-8 h-8 text-slate-300 mb-1" />
@@ -1550,28 +1588,44 @@ function LibraryContent() {
                     {/* Media Thumbnail Container */}
                     {post.mediaUrl || post.thumbnailUrl ? (
                       <div className="w-24 h-18 sm:w-28 sm:h-20 rounded-xl overflow-hidden bg-slate-950 border border-slate-200 relative group/media shrink-0 flex items-center justify-center shadow-2xs">
-                        {post.postType === 'video' ? (
-                          <>
-                            {/* eslint-disable-next-line @next/next/no-img-element */}
-                            <img
-                              src={post.thumbnailUrl || post.mediaUrl}
-                              alt="Video preview"
-                              onError={(e) => {
-                                if (post.thumbnailUrl && e.currentTarget.src !== post.thumbnailUrl) {
-                                  e.currentTarget.src = post.thumbnailUrl;
-                                }
-                              }}
-                              className="w-full h-full object-cover group-hover/media:scale-105 transition-transform duration-300"
-                            />
-                            <div className="absolute inset-0 bg-black/40 flex items-center justify-center">
-                              <div className="w-7 h-7 rounded-full bg-black/60 backdrop-blur-xs border border-white/40 flex items-center justify-center text-white shadow-md">
-                                <Play className="w-3 h-3 fill-white ml-0.5" />
-                              </div>
-                            </div>
-                            <div className="absolute top-1 left-1 px-1.5 py-0.5 rounded bg-black/75 text-[8px] font-black uppercase text-white">
-                              Video
-                            </div>
-                          </>
+                        {post.postType === 'video' || isVideoUrl(post.mediaUrl) ? (
+                          (() => {
+                            const imageThumb =
+                              post.thumbnailUrl && !isVideoUrl(post.thumbnailUrl)
+                                ? post.thumbnailUrl
+                                : post.featuredImageUrl && !isVideoUrl(post.featuredImageUrl)
+                                ? post.featuredImageUrl
+                                : null;
+                            const videoSrc = post.mediaUrl || post.thumbnailUrl || '';
+                            return (
+                              <>
+                                {imageThumb ? (
+                                  /* eslint-disable-next-line @next/next/no-img-element */
+                                  <img
+                                    src={imageThumb}
+                                    alt="Video preview"
+                                    className="w-full h-full object-cover group-hover/media:scale-105 transition-transform duration-300"
+                                  />
+                                ) : (
+                                  <video
+                                    src={videoSrc.includes('#') ? videoSrc : `${videoSrc}#t=0.1`}
+                                    muted
+                                    playsInline
+                                    preload="metadata"
+                                    className="w-full h-full object-cover group-hover/media:scale-105 transition-transform duration-300"
+                                  />
+                                )}
+                                <div className="absolute inset-0 bg-black/25 flex items-center justify-center pointer-events-none">
+                                  <div className="w-7 h-7 rounded-full bg-black/65 backdrop-blur-xs border border-white/40 flex items-center justify-center text-white shadow-md">
+                                    <Play className="w-3 h-3 fill-white ml-0.5" />
+                                  </div>
+                                </div>
+                                <div className="absolute top-1 left-1 px-1.5 py-0.5 rounded bg-black/75 text-[8px] font-black uppercase text-white">
+                                  Video
+                                </div>
+                              </>
+                            );
+                          })()
                         ) : (
                           <>
                             {/* eslint-disable-next-line @next/next/no-img-element */}
@@ -2670,8 +2724,16 @@ function PostInspectorDrawer({
               <div className="rounded-2xl overflow-hidden bg-slate-950 border border-slate-200 relative group flex items-center justify-center shadow-inner">
                 {post.postType === 'video' && mediaViewMode !== 'source' ? (
                   <video
-                    src={post.mediaUrl}
+                    key={post.mediaUrl || post.thumbnailUrl}
+                    src={post.mediaUrl || post.thumbnailUrl}
+                    poster={
+                      post.thumbnailUrl && !/\.(mp4|webm|mov|m4v)(\?|$)/i.test(post.thumbnailUrl)
+                        ? post.thumbnailUrl
+                        : undefined
+                    }
                     controls
+                    playsInline
+                    preload="metadata"
                     className="max-h-[460px] w-auto max-w-full object-contain rounded-xl shadow-lg"
                   />
                 ) : (
