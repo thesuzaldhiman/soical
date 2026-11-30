@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getDbPool, initDbTables } from '@/lib/db/mysql';
 import { dispatchToTargets, PublishTarget } from '@/lib/services/publisher';
 import { ensureFreshYouTubeTokensForUser } from '@/lib/utils/youtube-token';
+import { isDisconnectOrAuthError, notifyDisconnectIfNeeded } from '@/lib/utils/disconnect-alert';
 
 export async function GET(request: NextRequest) {
   return handleProcessQueue(request);
@@ -297,6 +298,17 @@ async function handleProcessQueue(request: NextRequest) {
 
           const nowIso = new Date().toISOString();
           const isSuccess = results.some((r) => r.status === 'success');
+
+          for (const resItem of results) {
+            if (resItem.status === 'failed' && isDisconnectOrAuthError(resItem.error)) {
+              await notifyDisconnectIfNeeded(pool, email, settings, {
+                platform: resItem.platform || 'social',
+                pageId: resItem.pageId,
+                pageName: resItem.pageName || resItem.pageId,
+                reason: resItem.error || 'Channel disconnected or authentication failed',
+              });
+            }
+          }
 
           posts[i] = {
             ...post,

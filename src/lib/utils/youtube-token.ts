@@ -1,4 +1,5 @@
 import type { Pool } from 'mysql2/promise';
+import { notifyDisconnectIfNeeded } from '@/lib/utils/disconnect-alert';
 
 export interface YouTubeRefreshResult {
   accessToken: string;
@@ -104,7 +105,15 @@ export async function ensureFreshYouTubeTokensForUser(
     if (!needsRefresh) continue;
 
     const refreshed = await refreshYouTubeAccessToken(acc.refreshToken, clientId, clientSecret);
-    if (!refreshed) continue;
+    if (!refreshed) {
+      await notifyDisconnectIfNeeded(pool, email, settings, {
+        platform: 'youtube',
+        pageId: pg.id,
+        pageName: pg.name || acc.name || pg.id,
+        reason: 'YouTube OAuth refresh token expired or revoked. Please reconnect your YouTube channel.',
+      });
+      continue;
+    }
 
     const nowIso = new Date().toISOString();
     acc.accessToken = refreshed.accessToken;
