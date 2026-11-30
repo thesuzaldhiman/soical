@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getDbPool, initDbTables } from '@/lib/db/mysql';
 import { dispatchToTargets, PublishTarget } from '@/lib/services/publisher';
+import { ensureFreshYouTubeTokensForUser } from '@/lib/utils/youtube-token';
 
 export async function GET(request: NextRequest) {
   return handleProcessQueue(request);
@@ -45,7 +46,7 @@ async function handleProcessQueue(request: NextRequest) {
     await initDbTables();
 
     const [rows] = await pool.query<any[]>(
-      'SELECT email, workspace, pages, posts, post_performances, automations, logs FROM app_user_data'
+      'SELECT email, workspace, accounts, pages, settings, posts, post_performances, automations, logs FROM app_user_data'
     );
 
     if (!rows || rows.length === 0) {
@@ -84,7 +85,9 @@ async function handleProcessQueue(request: NextRequest) {
     for (const row of rows) {
       const email = row.email;
       let posts = parseJson(row.posts, []);
+      const accounts = parseJson(row.accounts, []);
       const pages = parseJson(row.pages, []);
+      const settings = parseJson(row.settings, {});
       let workspace = parseJson(row.workspace, { monthlyPostsUsed: 0 });
       let performances = parseJson(row.post_performances, []);
       let logs = parseJson(row.logs, []);
@@ -247,6 +250,15 @@ async function handleProcessQueue(request: NextRequest) {
           'UPDATE app_user_data SET posts = ?, updated_at = NOW() WHERE email = ?',
           [JSON.stringify(posts), email]
         ).catch(() => {});
+
+        await ensureFreshYouTubeTokensForUser(
+          pool,
+          email,
+          accounts,
+          pages,
+          settings,
+          finalTargets.map((pg: any) => pg.id)
+        );
 
         const targetsPayload: PublishTarget[] = finalTargets.map((pg: any) => ({
           id: pg.id,
