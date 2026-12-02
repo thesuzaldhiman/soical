@@ -86,6 +86,7 @@ function SettingsContent() {
     workspace,
     settings,
     updateSettings,
+    deleteMetaApp,
     updateUser,
     updateWorkspace,
     isHydrated,
@@ -226,6 +227,7 @@ function SettingsContent() {
 
   // Save notice
   const [savedSuccess, setSavedSuccess] = useState(false);
+  const [syncError, setSyncError] = useState<string | null>(null);
 
   const currentOrigin =
     typeof window !== 'undefined'
@@ -470,30 +472,45 @@ function SettingsContent() {
     setShowMetaAppModal(true);
   };
 
-  const handleSaveMetaAppModal = (e: React.FormEvent) => {
+  const handleSaveMetaAppModal = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!metaAppNameInput.trim() || !metaAppIdInput.trim() || !metaAppSecretInput.trim()) return;
 
+    setSyncError(null);
     const trimmedNewName = metaAppNameInput.trim();
-    const existingApp = editingMetaAppId ? metaApps.find((a) => a.id === editingMetaAppId) : null;
-    const oldName = existingApp?.name;
 
     let updatedApps: MetaAppConfig[];
 
     if (editingMetaAppId) {
-      updatedApps = metaApps.map((a) => {
-        if (a.id === editingMetaAppId) {
-          return {
-            ...a,
-            name: trimmedNewName,
-            appId: metaAppIdInput.trim(),
-            appSecret: metaAppSecretInput.trim(),
-            notes: metaAppNotes.trim() || undefined,
-            isDefault: metaAppIsDefault || a.isDefault,
-          };
-        }
-        return metaAppIsDefault ? { ...a, isDefault: false } : a;
-      });
+      const hasMatch = metaApps.some((a) => a.id === editingMetaAppId);
+      if (hasMatch) {
+        updatedApps = metaApps.map((a) => {
+          if (a.id === editingMetaAppId) {
+            return {
+              ...a,
+              name: trimmedNewName,
+              appId: metaAppIdInput.trim(),
+              appSecret: metaAppSecretInput.trim(),
+              notes: metaAppNotes.trim() || undefined,
+              isDefault: metaAppIsDefault || a.isDefault,
+            };
+          }
+          return metaAppIsDefault ? { ...a, isDefault: false } : a;
+        });
+      } else {
+        const createdFromPrimary: MetaAppConfig = {
+          id: editingMetaAppId,
+          name: trimmedNewName,
+          appId: metaAppIdInput.trim(),
+          appSecret: metaAppSecretInput.trim(),
+          isDefault: metaAppIsDefault || metaApps.length === 0,
+          notes: metaAppNotes.trim() || undefined,
+          createdAt: new Date().toISOString(),
+        };
+        updatedApps = createdFromPrimary.isDefault
+          ? [createdFromPrimary, ...metaApps.map((a) => ({ ...a, isDefault: false }))]
+          : [...metaApps, createdFromPrimary];
+      }
     } else {
       const newApp: MetaAppConfig = {
         id: `meta_app_${Date.now()}`,
@@ -526,71 +543,21 @@ function SettingsContent() {
     const newSettings = {
       ...(settings || {}),
       metaApps: updatedApps,
-      metaAppId: defaultApp ? defaultApp.appId : fbAppId,
-      metaAppSecret: defaultApp ? defaultApp.appSecret : fbAppSecret,
+      metaAppId: defaultApp ? defaultApp.appId : '',
+      metaAppSecret: defaultApp ? defaultApp.appSecret : '',
     };
 
-    updateSettings(newSettings);
-
-    // Cascade update pages and accounts for direct sync
-    const updatedPages = (pages || []).map((p) => {
-      if (
-        editingMetaAppId &&
-        (p.metaAppId === editingMetaAppId ||
-          (existingApp && p.metaAppId === existingApp.appId) ||
-          (oldName && p.metaAppName === oldName))
-      ) {
-        return { ...p, metaAppId: editingMetaAppId, metaAppName: trimmedNewName };
-      }
-      return p;
-    });
-
-    const updatedAccounts = (accounts || []).map((acc) => {
-      if (
-        editingMetaAppId &&
-        (acc.metaAppId === editingMetaAppId ||
-          (existingApp && acc.metaAppId === existingApp.appId) ||
-          (oldName && acc.metaAppName === oldName))
-      ) {
-        const baseName = acc.name.replace(/\s*\([^)]*\)$/, '');
-        return {
-          ...acc,
-          metaAppId: editingMetaAppId,
-          metaAppName: trimmedNewName,
-          name: `${baseName} (${trimmedNewName})`,
-        };
-      }
-      return acc;
-    });
-
-    // Direct instant cloud sync
-    if (user?.email) {
-      try {
-        const cleanEmail = user.email.toLowerCase().trim();
-        const userKey = `sap_user_${cleanEmail.replace(/[^a-z0-9_]/g, '_')}_v1`;
-        const userStored = localStorage.getItem(userKey);
-        const payload = userStored ? JSON.parse(userStored) : { accounts: updatedAccounts, pages: updatedPages, workspace };
-        payload.settings = newSettings;
-        payload.pages = updatedPages;
-        payload.accounts = updatedAccounts;
-        localStorage.setItem(userKey, JSON.stringify(payload));
-
-        fetch('/api/user/sync', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ email: cleanEmail, payload, user }),
-        }).catch((err) => console.warn('[Direct Cloud Sync] Warning:', err));
-      } catch (e) {
-        console.warn('Storage sync error:', e);
-      }
+    const res = await updateSettings(newSettings);
+    if (!res.success) {
+      setSyncError(res.error || 'Meta App changes could not be saved to the server database.');
+    } else {
+      setSavedSuccess(true);
+      setTimeout(() => setSavedSuccess(false), 3000);
     }
-
-    setSavedSuccess(true);
-    setTimeout(() => setSavedSuccess(false), 3000);
     setShowMetaAppModal(false);
   };
 
-  const handleDeleteMetaApp = (id: string) => {
+  const handleDeleteMetaApp = async (id: string) => {
     const appToDelete = metaApps.find((a) => a.id === id);
     if (!appToDelete) return;
     const connectedCount = pages.filter(
@@ -603,9 +570,10 @@ function SettingsContent() {
 
     if (!window.confirm(confirmMsg)) return;
 
+    setSyncError(null);
     let updatedApps = metaApps.filter((a) => a.id !== id);
     if (appToDelete.isDefault && updatedApps.length > 0) {
-      updatedApps[0].isDefault = true;
+      updatedApps = updatedApps.map((a, idx) => (idx === 0 ? { ...a, isDefault: true } : a));
     }
 
     setMetaApps(updatedApps);
@@ -613,41 +581,23 @@ function SettingsContent() {
     if (defaultApp) {
       setFbAppId(defaultApp.appId);
       setFbAppSecret(defaultApp.appSecret);
+    } else {
+      setFbAppId('');
+      setFbAppSecret('');
     }
 
-    const newSettings = {
-      ...(settings || {}),
-      metaApps: updatedApps,
-      metaAppId: defaultApp ? defaultApp.appId : '',
-      metaAppSecret: defaultApp ? defaultApp.appSecret : '',
-    };
-
-    updateSettings(newSettings);
-
-    if (user?.email) {
-      try {
-        const cleanEmail = user.email.toLowerCase().trim();
-        const userKey = `sap_user_${cleanEmail.replace(/[^a-z0-9_]/g, '_')}_v1`;
-        const userStored = localStorage.getItem(userKey);
-        const payload = userStored ? JSON.parse(userStored) : { accounts, pages, workspace };
-        payload.settings = newSettings;
-        localStorage.setItem(userKey, JSON.stringify(payload));
-
-        fetch('/api/user/sync', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ email: cleanEmail, payload, user }),
-        }).catch((err) => console.warn('[Direct Cloud Sync] Warning:', err));
-      } catch (e) {
-        console.warn('Storage sync error:', e);
-      }
+    const res = await deleteMetaApp(id);
+    if (!res.success) {
+      setSyncError(res.error || 'Failed to delete Meta App from server database.');
+      return;
     }
 
     setSavedSuccess(true);
     setTimeout(() => setSavedSuccess(false), 3000);
   };
 
-  const handleSetDefaultMetaApp = (id: string) => {
+  const handleSetDefaultMetaApp = async (id: string) => {
+    setSyncError(null);
     const updatedApps = metaApps.map((a) => ({
       ...a,
       isDefault: a.id === id,
@@ -663,23 +613,12 @@ function SettingsContent() {
         metaAppId: defaultApp.appId,
         metaAppSecret: defaultApp.appSecret,
       };
-      updateSettings(newSettings);
-
-      if (user?.email) {
-        try {
-          const cleanEmail = user.email.toLowerCase().trim();
-          const userKey = `sap_user_${cleanEmail.replace(/[^a-z0-9_]/g, '_')}_v1`;
-          const userStored = localStorage.getItem(userKey);
-          const payload = userStored ? JSON.parse(userStored) : { accounts, pages, workspace };
-          payload.settings = newSettings;
-          localStorage.setItem(userKey, JSON.stringify(payload));
-
-          fetch('/api/user/sync', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ email: cleanEmail, payload, user }),
-          }).catch((err) => console.warn('[Direct Cloud Sync] Warning:', err));
-        } catch {}
+      const res = await updateSettings(newSettings);
+      if (!res.success) {
+        setSyncError(res.error || 'Failed to update default Meta App on server database.');
+      } else {
+        setSavedSuccess(true);
+        setTimeout(() => setSavedSuccess(false), 2500);
       }
     }
   };
@@ -830,8 +769,9 @@ function SettingsContent() {
     setTimeout(() => setSavedSuccess(false), 2500);
   };
 
-  const handleSave = (e: React.FormEvent) => {
+  const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
+    setSyncError(null);
 
     const wordsArray = sensitiveWordsRaw
       .split(/[,;\n]+/)
@@ -846,9 +786,9 @@ function SettingsContent() {
     };
 
     // 1. Save settings to state and persistent storage
-    updateSettings({
-      metaAppId: defaultApp ? defaultApp.appId : fbAppId.trim(),
-      metaAppSecret: defaultApp ? defaultApp.appSecret : fbAppSecret.trim(),
+    const res = await updateSettings({
+      metaAppId: defaultApp ? defaultApp.appId : (metaApps.length === 0 ? '' : fbAppId.trim()),
+      metaAppSecret: defaultApp ? defaultApp.appSecret : (metaApps.length === 0 ? '' : fbAppSecret.trim()),
       metaApps,
       ytClientId: ytClientId.trim(),
       ytClientSecret: ytClientSecret.trim(),
@@ -881,6 +821,11 @@ function SettingsContent() {
     updateUser({ name: userName.trim(), email: userEmail.trim() });
     updateWorkspace({ name: workspaceName.trim() });
 
+    if (!res.success) {
+      setSyncError(res.error || 'Settings saved locally, but server sync failed. Please try again.');
+      return;
+    }
+
     setSavedSuccess(true);
     setTimeout(() => setSavedSuccess(false), 3000);
   };
@@ -898,12 +843,21 @@ function SettingsContent() {
           </p>
         </div>
 
-        {savedSuccess && (
-          <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-emerald-50 text-emerald-800 text-xs font-bold border border-emerald-200 animate-fade-in shadow-2xs">
-            <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
-            <span>Settings saved successfully</span>
-          </div>
-        )}
+        <div className="flex items-center gap-2 flex-wrap">
+          {syncError && (
+            <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-rose-50 text-rose-800 text-xs font-bold border border-rose-200 shadow-2xs">
+              <AlertCircle className="w-3.5 h-3.5 text-rose-600" />
+              <span>{syncError}</span>
+            </div>
+          )}
+
+          {savedSuccess && (
+            <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-emerald-50 text-emerald-800 text-xs font-bold border border-emerald-200 animate-fade-in shadow-2xs">
+              <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
+              <span>Settings saved &amp; synced to server</span>
+            </div>
+          )}
+        </div>
       </div>
 
       {/* Tabs */}

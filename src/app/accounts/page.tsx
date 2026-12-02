@@ -74,6 +74,7 @@ function AccountsContent() {
     removeAccount,
     togglePageActive,
     disconnectPage,
+    disconnectPlatform,
     syncWordPressCategories,
     clearAllData,
     loadDemoData,
@@ -81,6 +82,7 @@ function AccountsContent() {
 
   // Selected account for deep page management modal (specifically for Facebook Pages)
   const [selectedPlatformModal, setSelectedPlatformModal] = useState<Platform | null>(null);
+  const [syncError, setSyncError] = useState<string | null>(null);
   const [connectModalOpen, setConnectModalOpen] = useState(false);
   const [connectPlatformChoice, setConnectPlatformChoice] = useState<Platform>('telegram');
 
@@ -210,6 +212,7 @@ function AccountsContent() {
 
         syncFacebookPages(
           {
+            id: parsed.accountId,
             name: `${firstPage.name} (${effectiveMetaAppName})`,
             accountId: parsed.user?.id || `fb_${Date.now()}`,
             accessToken: userToken,
@@ -799,12 +802,16 @@ function AccountsContent() {
 
         <div className="flex items-center gap-2 self-start sm:self-auto flex-wrap shrink-0">
           {/* Reset Workspace Data Button */}
-          {accounts.length > 0 && (
+          {(accounts.length > 0 || pages.length > 0) && (
             <button
               type="button"
-              onClick={() => {
+              onClick={async () => {
                 if (confirm('Are you sure you want to clear all connected accounts and posts?')) {
-                  clearAllData();
+                  setSyncError(null);
+                  const res = await clearAllData();
+                  if (!res.success) {
+                    setSyncError(res.error || 'Failed to reset accounts data on server.');
+                  }
                 }
               }}
               className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-[#E2E8F0] bg-white hover:bg-rose-50 hover:border-rose-200 text-slate-600 hover:text-rose-700 text-xs font-bold transition-all shadow-2xs cursor-pointer"
@@ -1078,6 +1085,20 @@ function AccountsContent() {
         })}
       </div>
 
+      {syncError && (
+        <div className="fixed bottom-5 right-5 z-[60] max-w-md rounded-2xl border border-rose-200 bg-rose-50 px-4 py-3 shadow-lg flex items-start gap-3">
+          <div className="flex-1 text-xs font-medium text-rose-800">{syncError}</div>
+          <button
+            type="button"
+            onClick={() => setSyncError(null)}
+            className="text-rose-500 hover:text-rose-700 cursor-pointer"
+            aria-label="Dismiss error"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
+
       {/* 4. Platform Page Management Modal */}
       {selectedPlatformModal && (
         <div className="fixed inset-0 bg-slate-950/40 backdrop-blur-xs z-50 flex items-center justify-center p-4">
@@ -1099,11 +1120,58 @@ function AccountsContent() {
               <button
                 type="button"
                 onClick={() => setSelectedPlatformModal(null)}
-                className="w-8 h-8 rounded-xl bg-[#F8F9FA] text-slate-500 hover:text-slate-900 flex items-center justify-center transition-colors"
+                className="w-8 h-8 rounded-xl bg-[#F8F9FA] text-slate-500 hover:text-slate-900 flex items-center justify-center transition-colors cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
+
+            {accounts.filter((acc) => acc.platform === selectedPlatformModal).length > 0 && (
+              <div className="space-y-2">
+                <p className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                  Connected Accounts
+                </p>
+                <div className="space-y-2">
+                  {accounts
+                    .filter((acc) => acc.platform === selectedPlatformModal)
+                    .map((acc) => (
+                      <div
+                        key={acc.id}
+                        className="flex items-center justify-between gap-3 px-3.5 py-2.5 rounded-2xl border border-[#E2E8F0] bg-[#F8F9FA]"
+                      >
+                        <div className="min-w-0">
+                          <p className="text-xs font-bold text-slate-900 truncate">{acc.name}</p>
+                          <p className="text-[11px] text-slate-500 truncate">
+                            Account ID: {acc.accountId}
+                            {acc.metaAppName ? ` • ${acc.metaAppName}` : ''}
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            if (
+                              !confirm(
+                                `Remove connected account "${acc.name}" and its destinations?`
+                              )
+                            ) {
+                              return;
+                            }
+                            setSyncError(null);
+                            const res = await removeAccount(acc.id);
+                            if (!res.success) {
+                              setSyncError(res.error || 'Failed to remove account from server.');
+                            }
+                          }}
+                          className="p-2 rounded-xl text-slate-400 hover:text-rose-600 hover:bg-rose-50 transition-colors shrink-0 cursor-pointer"
+                          title="Remove entire connected account"
+                        >
+                          <Trash2 className="w-4 h-4" />
+                        </button>
+                      </div>
+                    ))}
+                </div>
+              </div>
+            )}
 
             {/* List of Pages */}
             <div className="space-y-3">
@@ -1202,13 +1270,14 @@ function AccountsContent() {
 
                       <button
                         type="button"
-                        onClick={() => {
-                          disconnectPage(page.id);
-                          if (page.platform === 'wordpress') {
-                            removeAccount(page.accountId || page.id);
+                        onClick={async () => {
+                          setSyncError(null);
+                          const res = await disconnectPage(page.id);
+                          if (!res.success) {
+                            setSyncError(res.error || 'Failed to disconnect destination from server.');
                           }
                         }}
-                        className="p-2 rounded-xl text-slate-400 hover:text-rose-600 hover:bg-rose-50 transition-colors"
+                        className="p-2 rounded-xl text-slate-400 hover:text-rose-600 hover:bg-rose-50 transition-colors cursor-pointer"
                         title="Disconnect destination"
                       >
                         <Trash2 className="w-4 h-4" />
@@ -1224,11 +1293,42 @@ function AccountsContent() {
               )}
             </div>
 
-            <div className="pt-3 border-t border-[#E2E8F0] flex justify-end">
+            <div className="pt-3 border-t border-[#E2E8F0] flex items-center justify-between gap-3">
+              {accounts.some((a) => a.platform === selectedPlatformModal) ||
+              pages.some((p) => isPageForPlatform(p, selectedPlatformModal)) ? (
+                <button
+                  type="button"
+                  onClick={async () => {
+                    if (
+                      !confirm(
+                        `Disconnect all ${selectedPlatformModal} accounts and destinations? This removes them from the server too.`
+                      )
+                    ) {
+                      return;
+                    }
+                    setSyncError(null);
+                    const res = await disconnectPlatform(selectedPlatformModal);
+                    if (!res.success) {
+                      setSyncError(
+                        res.error || `Failed to disconnect ${selectedPlatformModal} from server.`
+                      );
+                      return;
+                    }
+                    setSelectedPlatformModal(null);
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 text-xs font-bold transition-colors cursor-pointer"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  <span>Disconnect All</span>
+                </button>
+              ) : (
+                <div />
+              )}
+
               <button
                 type="button"
                 onClick={() => setSelectedPlatformModal(null)}
-                className="px-5 py-2 rounded-xl bg-slate-900 hover:bg-black text-white text-xs font-bold shadow-xs"
+                className="px-5 py-2 rounded-xl bg-slate-900 hover:bg-black text-white text-xs font-bold shadow-xs cursor-pointer"
               >
                 Done
               </button>

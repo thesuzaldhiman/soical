@@ -190,12 +190,14 @@ export async function GET(request: NextRequest) {
     // 6. Normalize Facebook Pages and Extract Linked Instagram Business Profiles
     const effectiveMetaAppId = metaAppConfigId || appId;
     const effectiveMetaAppName = metaAppName || 'Meta App';
+    const newAccountId = `acc_facebook_${Date.now()}`;
 
     const normalizedPages = rawPages.map((p: any, idx: number) => {
       const count = Number(p.fan_count ?? p.followers_count ?? 0) || 0;
       const ig = p.instagram_business_account;
       return {
         id: `pg_fb_${p.id || Date.now()}_${idx}`,
+        accountId: newAccountId,
         platform: 'facebook',
         pageId: String(p.id),
         name: p.name || 'Facebook Page',
@@ -289,6 +291,7 @@ export async function GET(request: NextRequest) {
         name: userData?.name || 'Facebook User',
         avatarUrl: userData?.picture?.data?.url || '/icons/social/facebook.png',
       },
+      accountId: newAccountId,
       userAccessToken,
       userToken: userAccessToken,
       metaAppId: effectiveMetaAppId,
@@ -323,7 +326,6 @@ export async function GET(request: NextRequest) {
             try { currentPageAnalytics = typeof rows[0].page_analytics === 'string' ? JSON.parse(rows[0].page_analytics) : (rows[0].page_analytics || {}); } catch {}
           }
 
-          const newAccountId = `acc_facebook_${Date.now()}`;
           const newAccount = {
             id: newAccountId,
             platform: 'facebook',

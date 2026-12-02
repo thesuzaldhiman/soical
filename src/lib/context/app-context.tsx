@@ -94,6 +94,7 @@ interface AppContextType {
   ) => SocialAccount;
   syncFacebookPages: (
     accountPayload: {
+      id?: string;
       name: string;
       accountId: string;
       accessToken: string;
@@ -109,9 +110,10 @@ interface AppContextType {
   syncWordPressCategories: (siteUrl: string, newCategories: WordPressCategory[]) => void;
   addPages: (pagesToAdd: SocialPage[]) => void;
   updatePage: (id: string, pageData: Partial<SocialPage>) => void;
-  removeAccount: (id: string) => void;
+  removeAccount: (id: string) => Promise<{ success: boolean; error?: string }>;
   togglePageActive: (id: string) => void;
-  disconnectPage: (id: string) => void;
+  disconnectPage: (id: string) => Promise<{ success: boolean; error?: string }>;
+  disconnectPlatform: (platform: Platform) => Promise<{ success: boolean; error?: string }>;
   updateUser: (userData: Partial<User>) => void;
   updateWorkspace: (workspaceData: Partial<Workspace>) => void;
   createCategory: (name: string, color: string, pageIds: string[], tags: string[]) => void;
@@ -132,7 +134,8 @@ interface AppContextType {
   deleteLog: (logId: string) => Promise<{ success: boolean }>;
   clearAllLogs: () => Promise<{ success: boolean }>;
   refreshLogs: () => Promise<void>;
-  updateSettings: (newSettings: Partial<AppSettings>) => void;
+  updateSettings: (newSettings: Partial<AppSettings>) => Promise<{ success: boolean; error?: string }>;
+  deleteMetaApp: (id: string) => Promise<{ success: boolean; error?: string; metaApps?: MetaAppConfig[] }>;
   createAutomation: (feed: Omit<AutomationFeed, 'id' | 'itemsProcessed'>) => void;
   updateAutomation: (id: string, partial: Partial<AutomationFeed>) => void;
   toggleAutomation: (id: string) => void;
@@ -150,7 +153,7 @@ interface AppContextType {
     password: string
   ) => Promise<{ success: boolean; user?: User; message: string }>;
   logout: () => void;
-  clearAllData: () => void;
+  clearAllData: () => Promise<{ success: boolean; error?: string }>;
   loadDemoData: () => void;
 
   // Multi-Tenant SaaS Admin & User Management
@@ -265,9 +268,10 @@ export const FALLBACK_APP_CONTEXT: AppContextType = {
   syncWordPressCategories: noop,
   addPages: noop,
   updatePage: noop,
-  removeAccount: noop,
+  removeAccount: async () => ({ success: true }),
   togglePageActive: noop,
-  disconnectPage: noop,
+  disconnectPage: async () => ({ success: true }),
+  disconnectPlatform: async () => ({ success: true }),
   updateUser: noop,
   updateWorkspace: noop,
   createCategory: noop,
@@ -291,7 +295,8 @@ export const FALLBACK_APP_CONTEXT: AppContextType = {
   deleteLog: async () => ({ success: true }),
   clearAllLogs: async () => ({ success: true }),
   refreshLogs: noopAsync,
-  updateSettings: noop,
+  updateSettings: async () => ({ success: true }),
+  deleteMetaApp: async () => ({ success: true, metaApps: [] }),
   createAutomation: noop,
   updateAutomation: noop,
   toggleAutomation: noop,
@@ -304,7 +309,7 @@ export const FALLBACK_APP_CONTEXT: AppContextType = {
   loginWithGoogle: noop,
   loginWithEmail: async () => ({ success: false, message: '' }),
   logout: noop,
-  clearAllData: noop,
+  clearAllData: async () => ({ success: true }),
   loadDemoData: noop,
   allUsers: INITIAL_ALL_USERS,
   approveUser: noop,
@@ -447,9 +452,21 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   postsRef.current = posts;
   const pagesRef = useRef<SocialPage[]>(pages);
   pagesRef.current = pages;
+  const accountsRef = useRef<SocialAccount[]>(accounts);
+  accountsRef.current = accounts;
+  const settingsRef = useRef<AppSettings>(settings);
+  settingsRef.current = settings;
+  const userRef = useRef<User>(user);
+  userRef.current = user;
+  const workspaceRef = useRef<Workspace>(workspace);
+  workspaceRef.current = workspace;
   const dispatchingQueueIdsRef = useRef<Set<string>>(new Set());
   const isSyncingInsightsRef = useRef(false);
   const lastSyncInsightsTimeRef = useRef(0);
+  const accountsMutationAtRef = useRef(0);
+  const settingsMutationAtRef = useRef(0);
+  const lastSyncedSlicesRef = useRef<Record<string, string>>({});
+  const cloudSyncChainRef = useRef<Promise<void>>(Promise.resolve());
   const [allUsers, setAllUsers] = useState<User[]>(() => {
     if (typeof window !== 'undefined' && typeof localStorage !== 'undefined') {
       try {
@@ -493,14 +510,121 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     }
   }, [allUsers, isHydrated]);
 
+  const resolveActiveEmail = (): string => {
+    const raw =
+      userRef.current?.email ||
+      (typeof localStorage !== 'undefined' ? localStorage.getItem('sap_current_user_email') : '') ||
+      '';
+    return raw.toLowerCase().trim();
+  };
+
+  const updateLocalUserCache = (email: string, updates: Record<string, any>) => {
+    if (!email || typeof localStorage === 'undefined') return;
+    try {
+      const storageKey = getStorageKeyForEmail(email);
+      const stored = localStorage.getItem(storageKey);
+      const parsed = stored ? JSON.parse(stored) : {};
+      const next = { ...parsed, ...updates };
+      localStorage.setItem(storageKey, JSON.stringify(next));
+    } catch (err) {
+      console.warn('[Local Cache Update] Failed writing localStorage:', err);
+    }
+  };
+
+  const enqueueCloudOp = <T,>(op: () => Promise<T>): Promise<T> => {
+    const run = cloudSyncChainRef.current.then(op, op);
+    cloudSyncChainRef.current = run.then(
+      () => undefined,
+      () => undefined
+    );
+    return run;
+  };
+
+  const postSettingsApi = async (
+    email: string,
+    nextSettings: AppSettings
+  ): Promise<{ success: boolean; error?: string; settings?: AppSettings }> => {
+    if (!email || typeof window === 'undefined') return { success: true, settings: nextSettings };
+    return enqueueCloudOp(async () => {
+      try {
+        const res = await fetch('/api/settings', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          keepalive: true,
+          body: JSON.stringify({ email: email.toLowerCase().trim(), settings: nextSettings }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || data?.success === false) {
+          const errMsg = data?.error || `Settings sync failed (HTTP ${res.status})`;
+          console.error('[Settings Cloud Sync] Error:', errMsg);
+          return { success: false, error: errMsg };
+        }
+        if (data?.settings) {
+          lastSyncedSlicesRef.current.settings = JSON.stringify(data.settings);
+        }
+        return { success: true, settings: data?.settings || nextSettings };
+      } catch (e: unknown) {
+        const errMsg = e instanceof Error ? e.message : 'Network error saving settings';
+        console.error('[Settings Cloud Sync] Network error:', errMsg);
+        return { success: false, error: errMsg };
+      }
+    });
+  };
+
+  const postAccountsApi = async (
+    email: string,
+    nextAccounts: SocialAccount[],
+    nextPages: SocialPage[]
+  ): Promise<{ success: boolean; error?: string }> => {
+    if (!email || typeof window === 'undefined') return { success: true };
+    return enqueueCloudOp(async () => {
+      try {
+        const res = await fetch('/api/accounts', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          keepalive: true,
+          body: JSON.stringify({
+            email: email.toLowerCase().trim(),
+            accounts: nextAccounts,
+            pages: nextPages,
+          }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || data?.success === false) {
+          const errMsg = data?.error || `Accounts sync failed (HTTP ${res.status})`;
+          console.error('[Accounts Cloud Sync] Error:', errMsg);
+          return { success: false, error: errMsg };
+        }
+        lastSyncedSlicesRef.current.accounts = JSON.stringify(data?.accounts || nextAccounts);
+        lastSyncedSlicesRef.current.pages = JSON.stringify(data?.pages || nextPages);
+        return { success: true };
+      } catch (e: unknown) {
+        const errMsg = e instanceof Error ? e.message : 'Network error syncing accounts';
+        console.error('[Accounts Cloud Sync] Network error:', errMsg);
+        return { success: false, error: errMsg };
+      }
+    });
+  };
+
   // Synchronize state with Hostinger MySQL Database
-  const syncToCloud = (email: string, payload: any, userData?: any) => {
-    if (!email || typeof window === 'undefined') return;
-    fetch('/api/user/sync', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ email: email.toLowerCase().trim(), payload, user: userData }),
-    }).catch((e) => console.warn('[Cloud MySQL Sync] Failed background sync:', e));
+  const syncToCloud = async (email: string, payload: any, userData?: any): Promise<boolean> => {
+    if (!email || typeof window === 'undefined') return false;
+    try {
+      const res = await fetch('/api/user/sync', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: email.toLowerCase().trim(), payload, user: userData }),
+      });
+      if (!res.ok) {
+        const errText = await res.text().catch(() => '');
+        console.warn(`[Cloud MySQL Sync] HTTP ${res.status}:`, errText.slice(0, 200));
+        return false;
+      }
+      return true;
+    } catch (e) {
+      console.warn('[Cloud MySQL Sync] Failed background sync:', e);
+      return false;
+    }
   };
 
   const syncWordPressCategories = useCallback(
@@ -508,29 +632,35 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       if (!siteUrl || !Array.isArray(newCategories) || newCategories.length === 0) return;
       const cleanUrl = siteUrl.trim().toLowerCase().replace(/\/+$/, '');
 
-      setAccounts((prev) =>
-        prev.map((a) => {
-          if (a.platform === 'wordpress') {
-            const accUrl = (a.siteUrl || '').trim().toLowerCase().replace(/\/+$/, '');
-            if (accUrl.includes(cleanUrl) || cleanUrl.includes(accUrl)) {
-              return { ...a, wpCategories: newCategories };
-            }
+      const nextAccounts = accountsRef.current.map((a) => {
+        if (a.platform === 'wordpress') {
+          const accUrl = (a.siteUrl || '').trim().toLowerCase().replace(/\/+$/, '');
+          if (accUrl.includes(cleanUrl) || cleanUrl.includes(accUrl)) {
+            return { ...a, wpCategories: newCategories };
           }
-          return a;
-        })
-      );
+        }
+        return a;
+      });
+      const nextPages = pagesRef.current.map((p) => {
+        if (p.platform === 'wordpress') {
+          const pUrl = (p.siteUrl || '').trim().toLowerCase().replace(/\/+$/, '');
+          if (pUrl.includes(cleanUrl) || cleanUrl.includes(pUrl)) {
+            return { ...p, wpCategories: newCategories };
+          }
+        }
+        return p;
+      });
 
-      setPages((prev) =>
-        prev.map((p) => {
-          if (p.platform === 'wordpress') {
-            const pUrl = (p.siteUrl || '').trim().toLowerCase().replace(/\/+$/, '');
-            if (pUrl.includes(cleanUrl) || cleanUrl.includes(pUrl)) {
-              return { ...p, wpCategories: newCategories };
-            }
-          }
-          return p;
-        })
-      );
+      accountsRef.current = nextAccounts;
+      pagesRef.current = nextPages;
+      setAccounts(nextAccounts);
+      setPages(nextPages);
+
+      const cleanEmail = resolveActiveEmail();
+      if (cleanEmail) {
+        updateLocalUserCache(cleanEmail, { accounts: nextAccounts, pages: nextPages });
+        postAccountsApi(cleanEmail, nextAccounts, nextPages);
+      }
     },
     []
   );
@@ -540,8 +670,14 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     if (!email) return;
     const cleanEmail = email.toLowerCase().trim();
     const userKey = getStorageKeyForEmail(cleanEmail);
+    const fetchStartedAt = Date.now();
+    setIsCloudLoaded(false);
+    lastSyncedSlicesRef.current = {};
 
     // Strict multi-tenant state isolation: reset React state immediately so previous user's credentials never leak
+    accountsRef.current = [];
+    pagesRef.current = [];
+    settingsRef.current = INITIAL_SETTINGS;
     setAccounts([]);
     setPages([]);
     setCategories(INITIAL_CATEGORIES);
@@ -724,48 +860,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
               );
             }
 
-            // Read cached custom meta apps strictly from user-scoped localStorage (never global)
-            let cachedCustomMetaApps: MetaAppConfig[] = [];
-            if (typeof localStorage !== 'undefined') {
-              try {
-                const rawU = localStorage.getItem(userKey);
-                if (rawU) {
-                  const p = JSON.parse(rawU);
-                  if (Array.isArray(p.settings?.metaApps)) cachedCustomMetaApps = p.settings.metaApps;
-                }
-              } catch {}
-            }
-            if (cleanEmail !== 'suzaldhiman@gmail.com') {
-              cachedCustomMetaApps = cachedCustomMetaApps.filter(
-                (a) =>
-                  a.appId !== '933161523075809' &&
-                  a.appId !== '853147413771186' &&
-                  a.name !== 'rahul  App' &&
-                  a.name !== 'suzal app'
-              );
-            }
-
-            let effectiveMetaApps = dbMetaApps.map((ia) => {
-              const localMatch = cachedCustomMetaApps.find((ca) => ca.id === ia.id || ca.appId === ia.appId);
-              if (localMatch && localMatch.name && localMatch.name !== 'Primary Meta Developer App') {
-                return { ...ia, name: localMatch.name };
-              }
-              return ia;
-            });
-            cachedCustomMetaApps.forEach((ca) => {
-              if (!effectiveMetaApps.some((ea) => ea.id === ca.id || ea.appId === ca.appId)) {
-                effectiveMetaApps.push(ca);
-              }
-            });
-            if (cleanEmail !== 'suzaldhiman@gmail.com') {
-              effectiveMetaApps = effectiveMetaApps.filter(
-                (a) =>
-                  a.appId !== '933161523075809' &&
-                  a.appId !== '853147413771186' &&
-                  a.name !== 'rahul  App' &&
-                  a.name !== 'suzal app'
-              );
-            }
+            // MySQL is authoritative: never resurrect deleted Meta Apps from stale localStorage!
+            const effectiveMetaApps = dbMetaApps;
 
             let healedPages: SocialPage[] = [];
             if (Array.isArray(db.pages)) {
@@ -789,9 +885,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
                 });
               }
 
-              setPages(healedPages);
-              if (healedPages.length > 0) {
-                setTimeout(() => syncPageLiveFollowers(), 400);
+              if (accountsMutationAtRef.current <= fetchStartedAt) {
+                pagesRef.current = healedPages;
+                setPages(healedPages);
+                if (healedPages.length > 0) {
+                  setTimeout(() => syncPageLiveFollowers(), 400);
+                }
               }
             }
 
@@ -801,7 +900,6 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
                 if (a.platform === 'facebook' && !a.metaAppId) {
                   return !db.accounts.some((other: any) => other.platform === 'facebook' && other.metaAppId && other.accountId === a.accountId);
                 }
-                // Filter out orphaned WordPress accounts if user removed WordPress destinations
                 if (a.platform === 'wordpress') {
                   const hasWpPage = healedPages.some((p: any) => p.platform === 'wordpress' && (p.accountId === a.id || p.siteUrl === a.siteUrl));
                   if (!hasWpPage) return false;
@@ -809,7 +907,6 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
                 return true;
               });
 
-              // Extra anti-phantom check: If no WordPress destinations remain in pages, strip all WordPress accounts
               if (!healedPages.some((p) => p.platform === 'wordpress')) {
                 cleanedAccs = cleanedAccs.filter((a) => a.platform !== 'wordpress');
               }
@@ -827,82 +924,113 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
                 });
               }
 
-              setAccounts(cleanedAccs);
+              if (accountsMutationAtRef.current <= fetchStartedAt) {
+                accountsRef.current = cleanedAccs;
+                setAccounts(cleanedAccs);
+              }
             }
+
+            const loadedCategories = Array.isArray(db.categories) ? db.categories : INITIAL_CATEGORIES;
             if (Array.isArray(db.categories)) setCategories(db.categories);
-            if (Array.isArray(db.posts)) {
-              setPosts(db.posts);
-            }
-            if (Array.isArray(db.sigTemplates)) {
-              const filteredDbSig = db.sigTemplates.filter((t: any) => t.templateType !== 'reel');
-              setSigTemplates(filteredDbSig.length > 0 ? filteredDbSig : INITIAL_SIG_TEMPLATES);
-            }
+
+            const loadedPosts = Array.isArray(db.posts) ? db.posts : [];
+            if (Array.isArray(db.posts)) setPosts(db.posts);
+
+            const loadedSigTemplates = Array.isArray(db.sigTemplates)
+              ? (() => {
+                  const filteredDbSig = db.sigTemplates.filter((t: any) => t.templateType !== 'reel');
+                  return filteredDbSig.length > 0 ? filteredDbSig : INITIAL_SIG_TEMPLATES;
+                })()
+              : INITIAL_SIG_TEMPLATES;
+            if (Array.isArray(db.sigTemplates)) setSigTemplates(loadedSigTemplates);
+
+            const loadedReelTemplates =
+              Array.isArray(db.reelTemplates) && db.reelTemplates.length > 0
+                ? db.reelTemplates
+                : INITIAL_REEL_TEMPLATES;
             if (Array.isArray(db.reelTemplates) && db.reelTemplates.length > 0) {
               setReelTemplates(db.reelTemplates);
             }
-            if (db.pageAnalytics && typeof db.pageAnalytics === 'object') setPageAnalytics(db.pageAnalytics);
+
+            const loadedPageAnalytics =
+              db.pageAnalytics && typeof db.pageAnalytics === 'object' && !Array.isArray(db.pageAnalytics)
+                ? db.pageAnalytics
+                : {};
+            setPageAnalytics(loadedPageAnalytics);
+
+            const loadedPerformances = Array.isArray(db.postPerformances) ? db.postPerformances : [];
             if (Array.isArray(db.postPerformances)) setPostPerformances(db.postPerformances);
+
+            const loadedComments = Array.isArray(db.postComments) ? db.postComments : [];
             if (Array.isArray(db.postComments)) setPostComments(db.postComments);
-            if (Array.isArray(db.automations)) {
-              setAutomations((prev) => {
-                if (db.automations.length === 0 && prev.length > 0) {
-                  // User has local rules that DB hasn't recorded yet; keep and push to DB
-                  fetch('/api/automations', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    keepalive: true,
-                    body: JSON.stringify({ email: cleanEmail, automations: prev }),
-                  }).catch(() => {});
-                  return prev;
-                }
-                const incomingMap = new Map(db.automations.map((a: any) => [a.id, a]));
-                return [
-                  ...db.automations,
-                  ...prev.filter((p) => p && p.id && !incomingMap.has(p.id)),
-                ];
-              });
-            }
+
+            // MySQL is authoritative for automations too: never resurrect deleted rules from stale localStorage
+            const loadedAutomations = Array.isArray(db.automations) ? db.automations : [];
+            if (Array.isArray(db.automations)) setAutomations(db.automations);
+
             if (Array.isArray(db.logs)) setLogs(db.logs);
 
-            let finalSettingsObj: AppSettings | null = null;
+            let finalSettingsObj: AppSettings = settingsRef.current;
             if (db.settings && typeof db.settings === 'object') {
-              let cleanDbMetaApps = Array.isArray(db.settings.metaApps) ? db.settings.metaApps : [];
-              if (cleanEmail !== 'suzaldhiman@gmail.com') {
-                cleanDbMetaApps = cleanDbMetaApps.filter(
-                  (a: any) =>
-                    a.appId !== '933161523075809' &&
-                    a.appId !== '853147413771186' &&
-                    a.name !== 'rahul  App' &&
-                    a.name !== 'suzal app'
-                );
-              }
-              const finalMetaApps = effectiveMetaApps.length > 0 ? effectiveMetaApps : cleanDbMetaApps;
-
-              const finalSettings: AppSettings = {
+              const builtSettings: AppSettings = {
                 ...INITIAL_SETTINGS,
                 ...db.settings,
-                metaApps: finalMetaApps,
+                metaApps: effectiveMetaApps,
               };
               if (cleanEmail !== 'suzaldhiman@gmail.com') {
                 if (
-                  finalSettings.metaAppId === '933161523075809' ||
-                  finalSettings.metaAppId === '853147413771186'
+                  builtSettings.metaAppId === '933161523075809' ||
+                  builtSettings.metaAppId === '853147413771186'
                 ) {
-                  finalSettings.metaAppId = '';
-                  finalSettings.metaAppSecret = '';
+                  builtSettings.metaAppId = '';
+                  builtSettings.metaAppSecret = '';
                 }
               }
-              finalSettingsObj = finalSettings;
-              setSettings(finalSettings);
+              if (settingsMutationAtRef.current <= fetchStartedAt) {
+                finalSettingsObj = builtSettings;
+                settingsRef.current = builtSettings;
+                setSettings(builtSettings);
+              }
             }
-            if (db.workspace) setWorkspace(db.workspace);
 
-            // Update local storage cache safely with sanitized & healed data
+            const loadedWorkspace = db.workspace || workspaceRef.current;
+            if (db.workspace) {
+              workspaceRef.current = db.workspace;
+              setWorkspace(db.workspace);
+            }
+
+            const effectiveAccounts = accountsMutationAtRef.current > fetchStartedAt ? accountsRef.current : cleanedAccs;
+            const effectivePages = accountsMutationAtRef.current > fetchStartedAt ? pagesRef.current : healedPages;
+            const effectiveSettings = settingsMutationAtRef.current > fetchStartedAt ? settingsRef.current : finalSettingsObj;
+
+            lastSyncedSlicesRef.current = {
+              accounts: JSON.stringify(effectiveAccounts),
+              pages: JSON.stringify(effectivePages),
+              categories: JSON.stringify(loadedCategories),
+              posts: JSON.stringify(loadedPosts),
+              sigTemplates: JSON.stringify(loadedSigTemplates),
+              reelTemplates: JSON.stringify(loadedReelTemplates),
+              pageAnalytics: JSON.stringify(loadedPageAnalytics),
+              postPerformances: JSON.stringify(loadedPerformances),
+              postComments: JSON.stringify(loadedComments),
+              automations: JSON.stringify(loadedAutomations),
+              settings: JSON.stringify(effectiveSettings),
+              workspace: JSON.stringify(loadedWorkspace),
+            };
+
             const authoritativePayload = {
-              ...db,
-              accounts: cleanedAccs,
-              pages: healedPages,
-              settings: finalSettingsObj || db.settings,
+              accounts: effectiveAccounts,
+              pages: effectivePages,
+              categories: loadedCategories,
+              posts: loadedPosts,
+              sigTemplates: loadedSigTemplates,
+              reelTemplates: loadedReelTemplates,
+              pageAnalytics: loadedPageAnalytics,
+              postPerformances: loadedPerformances,
+              postComments: loadedComments,
+              automations: loadedAutomations,
+              settings: effectiveSettings,
+              workspace: loadedWorkspace,
               logs: Array.isArray(db.logs) ? db.logs : [],
             };
             if (typeof localStorage !== 'undefined') {
@@ -911,17 +1039,17 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
               } catch {}
             }
 
-            // If user had customized Meta App name locally or purged removed WP sites, ensure Hostinger MySQL is updated permanently
-            const hasCustomMetaName = effectiveMetaApps.some(
-              (ea) => ea.name && ea.name !== 'Primary Meta Developer App' && !dbMetaApps.some((da) => da.id === ea.id && da.name === ea.name)
-            );
-            const hadOrphanedWp = Array.isArray(db.accounts) && db.accounts.some((a: any) => a.platform === 'wordpress') && !healedPages.some((p) => p.platform === 'wordpress');
-            if (hasCustomMetaName || hadOrphanedWp) {
-              syncToCloud(cleanEmail, authoritativePayload, user);
+            const hadOrphanedWp =
+              accountsMutationAtRef.current <= fetchStartedAt &&
+              Array.isArray(db.accounts) &&
+              db.accounts.some((a: any) => a.platform === 'wordpress') &&
+              !healedPages.some((p) => p.platform === 'wordpress');
+            if (hadOrphanedWp) {
+              postAccountsApi(cleanEmail, cleanedAccs, healedPages);
             }
 
             // Auto-heal missing WordPress categories from cloud database sync
-            const cloudWpSite = (healedPages || []).find(
+            const cloudWpSite = (effectivePages || []).find(
               (p: any) => p.platform === 'wordpress' && p.siteUrl && (!p.wpCategories || p.wpCategories.length === 0)
             );
             if (cloudWpSite && cloudWpSite.siteUrl && typeof window !== 'undefined') {
@@ -1100,11 +1228,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     }
   }, [isHydrated, user]);
 
-  // Save to user-isolated localStorage and sync to Hostinger MySQL Database
+  // Save to user-isolated localStorage and sync ONLY changed slices to Hostinger MySQL Database
   useEffect(() => {
     if (!isHydrated || !isCloudLoaded || !isAuthenticated || !user?.email) return;
     const cleanEmail = user.email.toLowerCase().trim();
-    const payload = {
+    const sliceMap: Record<string, any> = {
       accounts,
       pages,
       categories,
@@ -1122,14 +1250,31 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     // 1. Save locally for instant offline cache
     try {
       const storageKey = getStorageKeyForEmail(cleanEmail);
-      localStorage.setItem(storageKey, JSON.stringify(payload));
+      localStorage.setItem(storageKey, JSON.stringify(sliceMap));
     } catch (e) {
       console.error('Failed to save state to localStorage:', e);
     }
 
-    // 2. Debounce sync to Hostinger MySQL Database (1.2s delay to batch rapid changes)
+    // 2. Collect only slices modified since the last cloud sync
+    const changedPayload: Record<string, any> = {};
+    const changedSerialized: Record<string, string> = {};
+    for (const [key, val] of Object.entries(sliceMap)) {
+      const serialized = JSON.stringify(val);
+      if (lastSyncedSlicesRef.current[key] !== serialized) {
+        changedPayload[key] = val;
+        changedSerialized[key] = serialized;
+      }
+    }
+
+    if (Object.keys(changedPayload).length === 0) return;
+
+    // 3. Debounce sync to Hostinger MySQL Database (1.2s delay to batch rapid changes)
     const timer = setTimeout(() => {
-      syncToCloud(cleanEmail, payload, user);
+      syncToCloud(cleanEmail, changedPayload, user).then((ok) => {
+        if (ok) {
+          Object.assign(lastSyncedSlicesRef.current, changedSerialized);
+        }
+      });
     }, 1200);
 
     return () => clearTimeout(timer);
@@ -1151,6 +1296,26 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     isAuthenticated,
     user?.email,
   ]);
+
+  const commitAccountsAndPages = (
+    nextAccounts: SocialAccount[],
+    nextPages: SocialPage[],
+    syncImmediately: boolean = true
+  ) => {
+    accountsMutationAtRef.current = Date.now();
+    accountsRef.current = nextAccounts;
+    pagesRef.current = nextPages;
+    setAccounts(nextAccounts);
+    setPages(nextPages);
+
+    const cleanEmail = resolveActiveEmail();
+    if (cleanEmail) {
+      updateLocalUserCache(cleanEmail, { accounts: nextAccounts, pages: nextPages });
+      if (syncImmediately) {
+        postAccountsApi(cleanEmail, nextAccounts, nextPages);
+      }
+    }
+  };
 
   const addAccount = (
     platform: Platform,
@@ -1193,7 +1358,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       tokenExpiresAt: new Date(Date.now() + 60 * 24 * 3600 * 1000).toISOString(),
       lastCheckedAt: new Date().toISOString(),
     };
-    setAccounts((prev) => [newAcc, ...prev]);
+    const nextAccounts = [newAcc, ...accountsRef.current];
+    let nextPages = pagesRef.current;
 
     // If direct page credentials provided, auto-add destination
     if (extra?.chatId || extra?.pageId || extra?.accessToken || extra?.botToken || extra?.siteUrl) {
@@ -1226,46 +1392,45 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
             ? ['publish_posts', 'manage_categories']
             : ['pages_manage_posts', 'pages_read_engagement'],
       };
-      setPages((prev) => [...prev, newPage]);
+      nextPages = [...pagesRef.current, newPage];
     }
 
+    commitAccountsAndPages(nextAccounts, nextPages);
     return newAcc;
   };
 
   const addPages = (pagesToAdd: SocialPage[]) => {
     const sanitizedIncoming = sanitizePages(pagesToAdd);
-    setPages((prev) => {
-      const incomingMap = new Map<string, SocialPage>();
-      sanitizedIncoming.forEach((p) => incomingMap.set(p.pageId, p));
+    const incomingMap = new Map<string, SocialPage>();
+    sanitizedIncoming.forEach((p) => incomingMap.set(p.pageId, p));
 
-      // 1. Update existing pages if re-imported with fresh token or updated metadata
-      const updatedPrev = prev.map((existing) => {
-        const incoming = incomingMap.get(existing.pageId);
-        if (incoming) {
-          incomingMap.delete(existing.pageId);
-          return {
-            ...existing,
-            platform: incoming.platform || existing.platform || 'facebook',
-            accessToken: incoming.accessToken || existing.accessToken,
-            name: incoming.name || existing.name,
-            avatarUrl: incoming.avatarUrl || existing.avatarUrl,
-            fanCount: incoming.fanCount ?? existing.fanCount,
-            followersCount: incoming.followersCount ?? existing.followersCount,
-            lastCheckedAt: incoming.lastCheckedAt || new Date().toISOString(),
-          };
-        }
-        return existing;
-      });
-
-      // 2. Append newly added pages
-      const fresh = Array.from(incomingMap.values());
-      return [...updatedPrev, ...fresh];
+    const updatedPrev = pagesRef.current.map((existing) => {
+      const incoming = incomingMap.get(existing.pageId);
+      if (incoming) {
+        incomingMap.delete(existing.pageId);
+        return {
+          ...existing,
+          platform: incoming.platform || existing.platform || 'facebook',
+          accessToken: incoming.accessToken || existing.accessToken,
+          name: incoming.name || existing.name,
+          avatarUrl: incoming.avatarUrl || existing.avatarUrl,
+          fanCount: incoming.fanCount ?? existing.fanCount,
+          followersCount: incoming.followersCount ?? existing.followersCount,
+          lastCheckedAt: incoming.lastCheckedAt || new Date().toISOString(),
+        };
+      }
+      return existing;
     });
+
+    const fresh = Array.from(incomingMap.values());
+    const nextPages = [...updatedPrev, ...fresh];
+    commitAccountsAndPages(accountsRef.current, nextPages);
     setTimeout(() => syncPageLiveFollowers(), 300);
   };
 
   const syncFacebookPages = (
     accountPayload: {
+      id?: string;
       name: string;
       accountId: string;
       accessToken: string;
@@ -1276,7 +1441,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     },
     newPages: SocialPage[]
   ): SocialAccount => {
-    const newAccountId = `acc_facebook_${Date.now()}`;
+    const newAccountId = accountPayload.id || `acc_facebook_${Date.now()}`;
     const newAccount: SocialAccount = {
       id: newAccountId,
       platform: 'facebook',
@@ -1291,20 +1456,17 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       metaAppName: accountPayload.metaAppName,
     };
 
-    // 1. Replace Facebook accounts:
-    // Remove existing Facebook accounts for this user ID, or linked to this metaAppId, or untagged legacy Facebook accounts
-    setAccounts((prev) => [
+    const nextAccounts = [
       newAccount,
-      ...prev.filter((a) => {
+      ...accountsRef.current.filter((a) => {
         if (a.platform !== 'facebook') return true;
         if (a.accountId === accountPayload.accountId) return false;
         if (accountPayload.metaAppId && a.metaAppId === accountPayload.metaAppId) return false;
         if (!a.metaAppId) return false;
         return true;
       }),
-    ]);
+    ];
 
-    // 2. Format new incoming pages (supports both Facebook and linked Instagram pages)
     const sanitizedIncoming = sanitizePages(
       newPages.map((p, idx) => {
         const isIg = p.platform === 'instagram' || p.id?.includes('ig') || p.targetUrl?.includes('instagram');
@@ -1322,77 +1484,114 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       })
     );
 
-    // 3. Replace Meta pages:
-    // Keep pages from other platforms, and Facebook/Instagram pages belonging to other Meta Apps
-    // Remove all old Facebook & Instagram pages from this Meta App or legacy untagged pages
-    setPages((prev) => {
-      const remainingOtherPages = prev.filter((p) => {
-        if (p.platform !== 'facebook' && p.platform !== 'instagram') return true;
-        // Keep Meta pages from other Meta Apps
-        if (p.metaAppId && accountPayload.metaAppId && p.metaAppId !== accountPayload.metaAppId) {
-          return true;
-        }
-        // Discard pages from this Meta App or legacy untagged
-        return false;
-      });
-
-      return [...sanitizedIncoming, ...remainingOtherPages];
+    const remainingOtherPages = pagesRef.current.filter((p) => {
+      if (p.platform !== 'facebook' && p.platform !== 'instagram') return true;
+      if (p.metaAppId && accountPayload.metaAppId && p.metaAppId !== accountPayload.metaAppId) {
+        return true;
+      }
+      return false;
     });
+    const nextPages = [...sanitizedIncoming, ...remainingOtherPages];
 
+    commitAccountsAndPages(nextAccounts, nextPages);
     setTimeout(() => syncPageLiveFollowers(), 300);
     return newAccount;
   };
 
   const updatePage = (id: string, pageData: Partial<SocialPage>) => {
-    setPages((prev) =>
-      prev.map((p) => {
-        if (p.id === id || p.pageId === id) {
-          return { ...p, ...pageData };
-        }
-        return p;
-      })
+    const nextPages = pagesRef.current.map((p) =>
+      p.id === id || p.pageId === id ? { ...p, ...pageData } : p
     );
+    commitAccountsAndPages(accountsRef.current, nextPages);
   };
 
-  const removeAccount = (id: string) => {
-    let targetAccount: SocialAccount | undefined;
-    setAccounts((prev) => {
-      targetAccount = prev.find((a) => a.id === id);
-      return prev.filter((a) => a.id !== id);
-    });
-    setPages((prev) => {
-      const nextPages = prev.filter((p) => {
-        if (p.accountId === id) return false;
-        if (targetAccount?.platform === 'wordpress') {
-          if (p.platform === 'wordpress' && (p.id === id || (targetAccount.siteUrl && p.siteUrl === targetAccount.siteUrl))) {
-            return false;
-          }
+  const removeAccount = async (id: string): Promise<{ success: boolean; error?: string }> => {
+    const targetAccount = accountsRef.current.find((a) => a.id === id || a.accountId === id);
+    const nextAccounts = accountsRef.current.filter((a) => a.id !== id && a.accountId !== id);
+    const nextPages = pagesRef.current.filter((p) => {
+      if (p.accountId === id || p.id === id) return false;
+      if (targetAccount) {
+        if (p.accountId === targetAccount.id) return false;
+        if (
+          targetAccount.platform === 'wordpress' &&
+          p.platform === 'wordpress' &&
+          targetAccount.siteUrl &&
+          p.siteUrl === targetAccount.siteUrl
+        ) {
+          return false;
         }
-        return true;
-      });
-      return nextPages;
+      }
+      return true;
+    });
+
+    commitAccountsAndPages(nextAccounts, nextPages, false);
+
+    const cleanEmail = resolveActiveEmail();
+    if (!cleanEmail || typeof window === 'undefined') return { success: true };
+
+    return enqueueCloudOp(async () => {
+      try {
+        const res = await fetch('/api/accounts', {
+          method: 'DELETE',
+          headers: { 'Content-Type': 'application/json' },
+          keepalive: true,
+          body: JSON.stringify({ email: cleanEmail, accountId: id }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || data?.success === false) {
+          return { success: false, error: data?.error || `Failed deleting account (HTTP ${res.status})` };
+        }
+        lastSyncedSlicesRef.current.accounts = JSON.stringify(data?.accounts || nextAccounts);
+        lastSyncedSlicesRef.current.pages = JSON.stringify(data?.pages || nextPages);
+        return { success: true };
+      } catch (err: unknown) {
+        return { success: false, error: err instanceof Error ? err.message : 'Network error deleting account' };
+      }
     });
   };
 
   const togglePageActive = (id: string) => {
-    setPages((prev) =>
-      prev.map((p) => (p.id === id ? { ...p, isActive: !p.isActive } : p))
-    );
+    const nextPages = pagesRef.current.map((p) => (p.id === id ? { ...p, isActive: !p.isActive } : p));
+    commitAccountsAndPages(accountsRef.current, nextPages);
   };
 
-  const disconnectPage = (id: string) => {
-    let nextPages: SocialPage[] = [];
-    let targetPage: SocialPage | undefined;
+  const disconnectPage = async (id: string): Promise<{ success: boolean; error?: string }> => {
+    const targetPage = pagesRef.current.find((p) => p.id === id || p.pageId === id);
+    const nextPages = pagesRef.current.filter((p) => p.id !== id && p.pageId !== id);
 
-    setPages((prev) => {
-      targetPage = prev.find((p) => p.id === id);
-      nextPages = prev.filter((p) => p.id !== id);
-      return nextPages;
+    const targetPlatform = String(targetPage?.platform || '').toLowerCase();
+    const remainingWpPages = nextPages.filter((p) => p.platform === 'wordpress');
+    const remainingSamePlatformCount = targetPlatform
+      ? nextPages.filter((p) => String(p.platform || '').toLowerCase() === targetPlatform).length
+      : -1;
+
+    const nextAccounts = accountsRef.current.filter((a) => {
+      const accPlat = String(a.platform || '').toLowerCase();
+      if (targetPage?.platform === 'wordpress' || (a.platform === 'wordpress' && remainingWpPages.length === 0)) {
+        if (remainingWpPages.length === 0) return false;
+        if (targetPage && (a.id === targetPage.accountId || a.id === targetPage.id)) return false;
+        if (
+          targetPage?.siteUrl &&
+          a.siteUrl &&
+          a.siteUrl.toLowerCase().trim() === targetPage.siteUrl.toLowerCase().trim()
+        ) {
+          return false;
+        }
+      } else if (targetPage?.accountId && a.id === targetPage.accountId) {
+        const hasOtherPages = nextPages.some((p) => p.accountId === targetPage.accountId);
+        if (!hasOtherPages) return false;
+      }
+      if (targetPlatform && accPlat === targetPlatform && remainingSamePlatformCount === 0) {
+        return false;
+      }
+      return true;
     });
+
+    commitAccountsAndPages(nextAccounts, nextPages, false);
 
     // Send instant alert email if configured in settings
     try {
-      const emailToSend = settings?.alertEmail || user?.email;
+      const emailToSend = settingsRef.current?.alertEmail || userRef.current?.email;
       if (emailToSend && targetPage) {
         fetch('/api/alerts/notify', {
           method: 'POST',
@@ -1410,26 +1609,69 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       console.warn('[Disconnect Notification Error]', e);
     }
 
-    // When a page is disconnected, clean up associated accounts to prevent phantom/orphaned accounts
-    setAccounts((prev) => {
-      const remainingWpPages = nextPages.filter((p) => p.platform === 'wordpress');
-      return prev.filter((a) => {
-        if (targetPage?.platform === 'wordpress' || (a.platform === 'wordpress' && remainingWpPages.length === 0)) {
-          if (remainingWpPages.length === 0) return false;
-          if (targetPage && (a.id === targetPage.accountId || a.id === targetPage.id)) return false;
-          if (
-            targetPage?.siteUrl &&
-            a.siteUrl &&
-            a.siteUrl.toLowerCase().trim() === targetPage.siteUrl.toLowerCase().trim()
-          ) {
-            return false;
-          }
-        } else if (targetPage?.accountId && a.id === targetPage.accountId) {
-          const hasOtherPages = nextPages.some((p) => p.accountId === targetPage?.accountId);
-          if (!hasOtherPages) return false;
+    const cleanEmail = resolveActiveEmail();
+    if (!cleanEmail || typeof window === 'undefined') return { success: true };
+
+    return enqueueCloudOp(async () => {
+      try {
+        const res = await fetch('/api/accounts', {
+          method: 'DELETE',
+          headers: { 'Content-Type': 'application/json' },
+          keepalive: true,
+          body: JSON.stringify({ email: cleanEmail, pageId: id }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || data?.success === false) {
+          return { success: false, error: data?.error || `Failed disconnecting page (HTTP ${res.status})` };
         }
-        return true;
-      });
+        lastSyncedSlicesRef.current.accounts = JSON.stringify(data?.accounts || nextAccounts);
+        lastSyncedSlicesRef.current.pages = JSON.stringify(data?.pages || nextPages);
+        return { success: true };
+      } catch (err: unknown) {
+        return { success: false, error: err instanceof Error ? err.message : 'Network error disconnecting page' };
+      }
+    });
+  };
+
+  const disconnectPlatform = async (platform: Platform): Promise<{ success: boolean; error?: string }> => {
+    const platLower = String(platform).toLowerCase();
+    const removedAccIds = new Set(
+      accountsRef.current
+        .filter((a) => String(a.platform || '').toLowerCase() === platLower)
+        .map((a) => a.id)
+    );
+    const nextAccounts = accountsRef.current.filter(
+      (a) => String(a.platform || '').toLowerCase() !== platLower
+    );
+    const nextPages = pagesRef.current.filter(
+      (p) =>
+        String(p.platform || '').toLowerCase() !== platLower &&
+        (!p.accountId || !removedAccIds.has(p.accountId))
+    );
+
+    commitAccountsAndPages(nextAccounts, nextPages, false);
+
+    const cleanEmail = resolveActiveEmail();
+    if (!cleanEmail || typeof window === 'undefined') return { success: true };
+
+    return enqueueCloudOp(async () => {
+      try {
+        const res = await fetch('/api/accounts', {
+          method: 'DELETE',
+          headers: { 'Content-Type': 'application/json' },
+          keepalive: true,
+          body: JSON.stringify({ email: cleanEmail, platform: platLower }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || data?.success === false) {
+          return { success: false, error: data?.error || `Failed disconnecting ${platform} (HTTP ${res.status})` };
+        }
+        lastSyncedSlicesRef.current.accounts = JSON.stringify(data?.accounts || nextAccounts);
+        lastSyncedSlicesRef.current.pages = JSON.stringify(data?.pages || nextPages);
+        return { success: true };
+      } catch (err: unknown) {
+        return { success: false, error: err instanceof Error ? err.message : 'Network error disconnecting platform' };
+      }
     });
   };
 
@@ -2585,153 +2827,215 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       const trimmed = newName.trim();
       if (!appId || !trimmed) return;
 
-      let nextSettingsObj: AppSettings | null = null;
-      let targetAppObj: MetaAppConfig | undefined;
-      let oldNameStr: string | undefined;
+      const currentApps = settingsRef.current?.metaApps || [];
+      const targetAppObj = currentApps.find((a) => a.id === appId || a.appId === appId);
+      const oldNameStr = targetAppObj?.name;
 
-      setSettings((prev) => {
-        const currentApps = prev?.metaApps || [];
-        targetAppObj = currentApps.find((a) => a.id === appId || a.appId === appId);
-        oldNameStr = targetAppObj?.name;
+      const updatedApps = currentApps.map((a) =>
+        a.id === appId || a.appId === appId ? { ...a, name: trimmed } : a
+      );
 
-        const updatedApps = currentApps.map((a) => {
-          if (a.id === appId || a.appId === appId) {
-            return { ...a, name: trimmed };
-          }
-          return a;
-        });
+      const nextSettingsObj: AppSettings = {
+        ...(settingsRef.current || INITIAL_SETTINGS),
+        metaApps: updatedApps,
+      };
+      settingsMutationAtRef.current = Date.now();
+      settingsRef.current = nextSettingsObj;
+      setSettings(nextSettingsObj);
 
-        const nextSettings: AppSettings = {
-          ...(prev || INITIAL_SETTINGS),
-          metaApps: updatedApps,
-        };
-        nextSettingsObj = nextSettings;
-        return nextSettings;
-      });
-
-      let nextPages: SocialPage[] = [];
-      setPages((prevPages) => {
-        nextPages = prevPages.map((p) => {
-          const isMatch =
-            p.metaAppId === appId ||
-            (targetAppObj && (p.metaAppId === targetAppObj.appId || p.metaAppId === targetAppObj.id)) ||
-            (oldNameStr && p.metaAppName === oldNameStr);
-          if (isMatch) {
-            return {
-              ...p,
-              metaAppId: targetAppObj?.id || appId,
-              metaAppName: trimmed,
-            };
-          }
-          return p;
-        });
-        if (typeof localStorage !== 'undefined') {
-          try {
-            localStorage.setItem('sap_social_pages', JSON.stringify(nextPages));
-          } catch {}
+      const nextPages = pagesRef.current.map((p) => {
+        const isMatch =
+          p.metaAppId === appId ||
+          (targetAppObj && (p.metaAppId === targetAppObj.appId || p.metaAppId === targetAppObj.id)) ||
+          (oldNameStr && p.metaAppName === oldNameStr);
+        if (isMatch) {
+          return {
+            ...p,
+            metaAppId: targetAppObj?.id || appId,
+            metaAppName: trimmed,
+          };
         }
-        return nextPages;
+        return p;
       });
 
-      let nextAccounts: SocialAccount[] = [];
-      setAccounts((prevAccounts) => {
-        nextAccounts = prevAccounts.map((acc) => {
-          const isMatch =
-            acc.metaAppId === appId ||
-            (targetAppObj && (acc.metaAppId === targetAppObj.appId || acc.metaAppId === targetAppObj.id)) ||
-            (oldNameStr && acc.metaAppName === oldNameStr);
-          if (isMatch) {
-            const baseName = acc.name.replace(/\s*\([^)]*\)$/, '');
-            return {
-              ...acc,
-              metaAppId: targetAppObj?.id || appId,
-              metaAppName: trimmed,
-              name: `${baseName} (${trimmed})`,
-            };
-          }
-          return acc;
-        });
-        return nextAccounts;
-      });
-
-      if (typeof localStorage !== 'undefined') {
-        try {
-          if (user?.email) {
-            const userKey = getStorageKeyForEmail(user.email);
-            const userStored = localStorage.getItem(userKey);
-            const userPayload = userStored ? JSON.parse(userStored) : {};
-            if (nextSettingsObj) userPayload.settings = nextSettingsObj;
-            userPayload.pages = nextPages;
-            userPayload.accounts = nextAccounts;
-            localStorage.setItem(userKey, JSON.stringify(userPayload));
-            syncToCloud(user.email, userPayload, user);
-          }
-        } catch (e) {
-          console.warn('[renameMetaApp] Storage sync error:', e);
+      const nextAccounts = accountsRef.current.map((acc) => {
+        const isMatch =
+          acc.metaAppId === appId ||
+          (targetAppObj && (acc.metaAppId === targetAppObj.appId || acc.metaAppId === targetAppObj.id)) ||
+          (oldNameStr && acc.metaAppName === oldNameStr);
+        if (isMatch) {
+          const baseName = acc.name.replace(/\s*\([^)]*\)$/, '');
+          return {
+            ...acc,
+            metaAppId: targetAppObj?.id || appId,
+            metaAppName: trimmed,
+            name: `${baseName} (${trimmed})`,
+          };
         }
+        return acc;
+      });
+
+      commitAccountsAndPages(nextAccounts, nextPages, false);
+
+      const cleanEmail = resolveActiveEmail();
+      if (cleanEmail) {
+        updateLocalUserCache(cleanEmail, {
+          settings: nextSettingsObj,
+          pages: nextPages,
+          accounts: nextAccounts,
+        });
+        postSettingsApi(cleanEmail, nextSettingsObj);
+        postAccountsApi(cleanEmail, nextAccounts, nextPages);
       }
     },
-    [user, getStorageKeyForEmail, syncToCloud]
+    []
   );
 
-  const updateSettings = (newSettings: Partial<AppSettings>) => {
-    setSettings((prev) => {
-      const updated = { ...prev, ...newSettings };
+  const updateSettings = async (
+    newSettings: Partial<AppSettings>
+  ): Promise<{ success: boolean; error?: string }> => {
+    const updated: AppSettings = { ...settingsRef.current, ...newSettings };
+    settingsMutationAtRef.current = Date.now();
+    settingsRef.current = updated;
+    setSettings(updated);
 
-      // Cascade update pages and accounts if metaApps names changed
-      if (Array.isArray(newSettings.metaApps) && newSettings.metaApps.length > 0) {
-        const appConfigs = newSettings.metaApps;
-        setPages((prevPages) => {
-          let hasDiff = false;
-          const nextPgs = prevPages.map((p) => {
-            if (p.platform === 'facebook') {
-              const matched = appConfigs.find(
-                (a) => a.id === p.metaAppId || a.appId === p.metaAppId || (p.metaAppName && a.name !== p.metaAppName && (a.id === p.metaAppId || a.appId === p.metaAppId))
-              );
-              if (matched && p.metaAppName !== matched.name) {
-                hasDiff = true;
-                return { ...p, metaAppName: matched.name, metaAppId: matched.id };
-              }
-            }
-            return p;
-          });
-          return hasDiff ? nextPgs : prevPages;
-        });
+    let nextPages = pagesRef.current;
+    let nextAccounts = accountsRef.current;
+    let accountsOrPagesChanged = false;
 
-        setAccounts((prevAccounts) => {
-          let hasDiff = false;
-          const nextAccs = prevAccounts.map((a) => {
-            if (a.platform === 'facebook') {
-              const matched = appConfigs.find((app) => app.id === a.metaAppId || app.appId === a.metaAppId);
-              if (matched && (a.metaAppName !== matched.name || !a.name.includes(`(${matched.name})`))) {
-                hasDiff = true;
-                const baseName = a.name.replace(/\s*\([^)]*\)$/, '');
-                return { ...a, metaAppName: matched.name, metaAppId: matched.id, name: `${baseName} (${matched.name})` };
-              }
-            }
-            return a;
-          });
-          return hasDiff ? nextAccs : prevAccounts;
-        });
-      }
-
-      if (typeof localStorage !== 'undefined') {
-        try {
-          if (user?.email) {
-            const userKey = getStorageKeyForEmail(user.email);
-            const userStored = localStorage.getItem(userKey);
-            const userPayload = userStored ? JSON.parse(userStored) : {};
-            userPayload.settings = updated;
-            localStorage.setItem(userKey, JSON.stringify(userPayload));
-
-            // Immediately persist updated credentials/settings to Hostinger MySQL
-            syncToCloud(user.email, userPayload, user);
+    // Cascade update pages and accounts if metaApps names changed
+    if (Array.isArray(newSettings.metaApps) && newSettings.metaApps.length > 0) {
+      const appConfigs = newSettings.metaApps;
+      let pagesDiff = false;
+      nextPages = pagesRef.current.map((p) => {
+        if (p.platform === 'facebook') {
+          const matched = appConfigs.find(
+            (a) => a.id === p.metaAppId || a.appId === p.metaAppId || (p.metaAppName && a.name !== p.metaAppName && (a.id === p.metaAppId || a.appId === p.metaAppId))
+          );
+          if (matched && p.metaAppName !== matched.name) {
+            pagesDiff = true;
+            return { ...p, metaAppName: matched.name, metaAppId: matched.id };
           }
-        } catch (e) {
-          console.error('Failed to sync settings:', e);
         }
+        return p;
+      });
+
+      let accsDiff = false;
+      nextAccounts = accountsRef.current.map((a) => {
+        if (a.platform === 'facebook') {
+          const matched = appConfigs.find((app) => app.id === a.metaAppId || app.appId === a.metaAppId);
+          if (matched && (a.metaAppName !== matched.name || !a.name.includes(`(${matched.name})`))) {
+            accsDiff = true;
+            const baseName = a.name.replace(/\s*\([^)]*\)$/, '');
+            return { ...a, metaAppName: matched.name, metaAppId: matched.id, name: `${baseName} (${matched.name})` };
+          }
+        }
+        return a;
+      });
+
+      if (pagesDiff || accsDiff) {
+        accountsOrPagesChanged = true;
+        commitAccountsAndPages(nextAccounts, nextPages, false);
       }
-      return updated;
+    }
+
+    const cleanEmail = resolveActiveEmail();
+    if (!cleanEmail || typeof window === 'undefined') {
+      return { success: true };
+    }
+
+    updateLocalUserCache(cleanEmail, {
+      settings: updated,
+      ...(accountsOrPagesChanged ? { pages: nextPages, accounts: nextAccounts } : {}),
+    });
+
+    const settingsRes = await postSettingsApi(cleanEmail, updated);
+    if (accountsOrPagesChanged) {
+      await postAccountsApi(cleanEmail, nextAccounts, nextPages);
+    }
+
+    return settingsRes.success
+      ? { success: true }
+      : { success: false, error: settingsRes.error || 'Failed to save settings to database' };
+  };
+
+  const deleteMetaApp = async (
+    id: string
+  ): Promise<{ success: boolean; error?: string; metaApps?: MetaAppConfig[] }> => {
+    const currentApps = Array.isArray(settingsRef.current?.metaApps) ? settingsRef.current.metaApps : [];
+    const appToDelete = currentApps.find((a) => a.id === id || a.appId === id);
+
+    let nextApps = currentApps.filter((a) => a.id !== id && a.appId !== id);
+    if (nextApps.length > 0 && (appToDelete?.isDefault || !nextApps.some((a) => a.isDefault))) {
+      nextApps = nextApps.map((a, idx) => (idx === 0 ? { ...a, isDefault: true } : a));
+    }
+
+    const defaultApp = nextApps.find((a) => a.isDefault) || nextApps[0] || null;
+
+    const updatedSettings: AppSettings = {
+      ...settingsRef.current,
+      metaApps: nextApps,
+      metaAppId: defaultApp
+        ? defaultApp.appId
+        : id === 'meta_app_primary' ||
+          (appToDelete && settingsRef.current?.metaAppId === appToDelete.appId) ||
+          settingsRef.current?.metaAppId === id ||
+          nextApps.length === 0
+        ? ''
+        : settingsRef.current?.metaAppId || '',
+      metaAppSecret: defaultApp
+        ? defaultApp.appSecret
+        : id === 'meta_app_primary' ||
+          (appToDelete && settingsRef.current?.metaAppId === appToDelete.appId) ||
+          settingsRef.current?.metaAppId === id ||
+          nextApps.length === 0
+        ? ''
+        : settingsRef.current?.metaAppSecret || '',
+    };
+
+    settingsMutationAtRef.current = Date.now();
+    settingsRef.current = updatedSettings;
+    setSettings(updatedSettings);
+
+    const cleanEmail = resolveActiveEmail();
+    if (!cleanEmail || typeof window === 'undefined') {
+      return { success: true, metaApps: nextApps };
+    }
+
+    updateLocalUserCache(cleanEmail, { settings: updatedSettings });
+
+    return enqueueCloudOp(async () => {
+      try {
+        const res = await fetch('/api/settings', {
+          method: 'DELETE',
+          headers: { 'Content-Type': 'application/json' },
+          keepalive: true,
+          body: JSON.stringify({ email: cleanEmail, metaAppId: id }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || data?.success === false) {
+          const errMsg = data?.error || `Failed deleting Meta App from server (HTTP ${res.status})`;
+          console.error('[deleteMetaApp] Server error:', errMsg);
+          return { success: false, error: errMsg, metaApps: nextApps };
+        }
+        if (data?.settings && typeof data.settings === 'object') {
+          const serverSettings = { ...INITIAL_SETTINGS, ...data.settings };
+          settingsRef.current = serverSettings;
+          setSettings(serverSettings);
+          lastSyncedSlicesRef.current.settings = JSON.stringify(serverSettings);
+          updateLocalUserCache(cleanEmail, { settings: serverSettings });
+          return {
+            success: true,
+            metaApps: Array.isArray(serverSettings.metaApps) ? serverSettings.metaApps : nextApps,
+          };
+        }
+        lastSyncedSlicesRef.current.settings = JSON.stringify(updatedSettings);
+        return { success: true, metaApps: nextApps };
+      } catch (err: unknown) {
+        const errMsg = err instanceof Error ? err.message : 'Network error deleting Meta App';
+        console.error('[deleteMetaApp] Network error:', errMsg);
+        return { success: false, error: errMsg, metaApps: nextApps };
+      }
     });
   };
 
@@ -3611,7 +3915,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     setWorkspace(INITIAL_WORKSPACE);
   };
 
-  const clearAllData = () => {
+  const clearAllData = async (): Promise<{ success: boolean; error?: string }> => {
+    accountsMutationAtRef.current = Date.now();
+    accountsRef.current = [];
+    pagesRef.current = [];
+    postsRef.current = [];
     setAccounts([]);
     setPages([]);
     setCategories([]);
@@ -3620,15 +3928,58 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     setPageAnalytics({});
     setPostPerformances([]);
     setPostComments([]);
+
+    const cleanEmail = resolveActiveEmail();
     try {
-      if (user?.email) {
-        localStorage.removeItem(getStorageKeyForEmail(user.email));
+      if (cleanEmail) {
+        updateLocalUserCache(cleanEmail, {
+          accounts: [],
+          pages: [],
+          categories: [],
+          posts: [],
+          automations: [],
+          pageAnalytics: {},
+          postPerformances: [],
+          postComments: [],
+        });
       }
       localStorage.removeItem(STORAGE_KEY);
       localStorage.removeItem('sap_saas_app_state_v2');
     } catch (e) {
       console.error(e);
     }
+
+    lastSyncedSlicesRef.current = {
+      ...lastSyncedSlicesRef.current,
+      accounts: '[]',
+      pages: '[]',
+      categories: '[]',
+      posts: '[]',
+      automations: '[]',
+      pageAnalytics: '{}',
+      postPerformances: '[]',
+      postComments: '[]',
+    };
+
+    if (!cleanEmail || typeof window === 'undefined') return { success: true };
+
+    return enqueueCloudOp(async () => {
+      try {
+        const res = await fetch('/api/accounts', {
+          method: 'DELETE',
+          headers: { 'Content-Type': 'application/json' },
+          keepalive: true,
+          body: JSON.stringify({ email: cleanEmail, clearAll: true }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || data?.success === false) {
+          return { success: false, error: data?.error || `Reset failed on server (HTTP ${res.status})` };
+        }
+        return { success: true };
+      } catch (err: unknown) {
+        return { success: false, error: err instanceof Error ? err.message : 'Network error resetting workspace' };
+      }
+    });
   };
 
   const loadDemoData = () => {
@@ -3645,7 +3996,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   // Live sync actions (Authentic API query, zero random artificial inflation)
   const syncPageLiveFollowers = async (pageId?: string) => {
     const now = new Date().toISOString();
-    const targetPages = pages.filter((p) => !pageId || p.id === pageId);
+    const currentPages = pagesRef.current;
+    const currentAccounts = accountsRef.current;
+    const targetPages = currentPages.filter((p) => !pageId || p.id === pageId);
+    if (targetPages.length === 0) return;
 
     try {
       const res = await fetch('/api/sync/followers', {
@@ -3653,7 +4007,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           pages: targetPages.map((p) => {
-            const acc = accounts.find((a) => a.id === p.accountId);
+            const acc = currentAccounts.find((a) => a.id === p.accountId);
             return {
               id: p.id,
               platform: p.platform,
@@ -3666,7 +4020,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
               followersCount: p.followersCount,
             };
           }),
-          ytApiKey: settings?.ytApiKey || undefined,
+          ytApiKey: settingsRef.current?.ytApiKey || undefined,
         }),
       });
 
@@ -4143,6 +4497,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         removeAccount,
         togglePageActive,
         disconnectPage,
+        disconnectPlatform,
         updateUser,
         updateWorkspace,
         createCategory,
@@ -4160,6 +4515,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         clearAllLogs,
         refreshLogs,
         updateSettings,
+        deleteMetaApp,
         createAutomation,
         updateAutomation,
         toggleAutomation,
