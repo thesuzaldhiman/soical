@@ -34,7 +34,7 @@ function LogsContent() {
   const { posts, pages, logs, deleteLog, clearAllLogs, refreshLogs, retryPost } = useApp();
 
   const [searchQuery, setSearchQuery] = useState('');
-  const [statusFilter, setStatusFilter] = useState<'all' | 'success' | 'failed'>('all');
+  const [statusFilter, setStatusFilter] = useState<'all' | 'success' | 'scheduled' | 'draft' | 'failed'>('all');
   const [platformFilter, setPlatformFilter] = useState<string>('all');
   const [expandedLogId, setExpandedLogId] = useState<string | null>(null);
   const [isRefreshing, setIsRefreshing] = useState(false);
@@ -140,6 +140,7 @@ function LogsContent() {
   });
 
   const successCount = allLogs.filter((l) => l.status === 'success').length;
+  const scheduledCount = allLogs.filter((l) => l.status === 'scheduled' || l.status === 'publishing').length;
   const failureCount = allLogs.filter((l) => l.status === 'failed').length;
 
   const handleExportCSV = () => {
@@ -279,7 +280,7 @@ function LogsContent() {
         <div className="flex items-center gap-2 w-full sm:w-auto justify-end flex-wrap">
           {/* Status filter */}
           <div className="inline-flex items-center p-1 rounded-xl bg-[#F8F8F6] border border-[#E8E8E4]">
-            {(['all', 'success', 'failed'] as const).map((s) => (
+            {(['all', 'success', 'scheduled', 'draft', 'failed'] as const).map((s) => (
               <button
                 key={s}
                 type="button"
@@ -290,7 +291,7 @@ function LogsContent() {
                     : 'text-slate-500 hover:text-slate-900'
                 }`}
               >
-                {s}
+                {s === 'scheduled' && scheduledCount > 0 ? `Scheduled (${scheduledCount})` : s}
               </button>
             ))}
           </div>
@@ -348,6 +349,21 @@ function LogsContent() {
                               <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
                               Success
                             </span>
+                          ) : log.status === 'scheduled' ? (
+                            <span className="inline-flex items-center gap-1.5 text-[10px] font-bold px-2.5 py-0.5 rounded-full bg-amber-50 text-amber-700 border border-amber-200">
+                              <span className="w-1.5 h-1.5 rounded-full bg-amber-500" />
+                              Scheduled
+                            </span>
+                          ) : log.status === 'publishing' ? (
+                            <span className="inline-flex items-center gap-1.5 text-[10px] font-bold px-2.5 py-0.5 rounded-full bg-indigo-50 text-indigo-700 border border-indigo-200">
+                              <span className="w-1.5 h-1.5 rounded-full bg-indigo-500 animate-pulse" />
+                              Publishing
+                            </span>
+                          ) : log.status === 'draft' ? (
+                            <span className="inline-flex items-center gap-1.5 text-[10px] font-bold px-2.5 py-0.5 rounded-full bg-slate-100 text-slate-700 border border-slate-200">
+                              <span className="w-1.5 h-1.5 rounded-full bg-slate-400" />
+                              Draft
+                            </span>
                           ) : (
                             <span className="inline-flex items-center gap-1.5 text-[10px] font-bold px-2.5 py-0.5 rounded-full bg-rose-50 text-rose-700 border border-rose-200">
                               <span className="w-1.5 h-1.5 rounded-full bg-rose-500" />
@@ -383,6 +399,19 @@ function LogsContent() {
                                 </div>
                               )}
                             </div>
+                          ) : log.status === 'scheduled' ? (
+                            <span className="text-amber-700 font-medium text-[11px] inline-flex items-center gap-1">
+                              <Clock className="w-3 h-3" />
+                              <span>Queued for scheduled dispatch</span>
+                            </span>
+                          ) : log.status === 'publishing' ? (
+                            <span className="text-indigo-700 font-medium text-[11px]">
+                              Dispatch in progress...
+                            </span>
+                          ) : log.status === 'draft' ? (
+                            <span className="text-slate-500 font-medium text-[11px]">
+                              Saved as draft in Library
+                            </span>
                           ) : (
                             <span className="text-rose-600 font-medium text-[11px] truncate max-w-xs block" title={log.error}>
                               {log.error || 'Unknown dispatch error'}
