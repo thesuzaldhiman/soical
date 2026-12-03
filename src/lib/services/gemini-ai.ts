@@ -18,11 +18,19 @@ export const SUPPORTED_GEMINI_MODELS = [
   { id: 'gemini-2.5-flash', label: 'Gemini 2.5 Flash (Legacy)' },
 ] as const;
 
-const DEPRECATED_MODELS = new Set(['gemini-2.5-pro', 'gemini-2.0-flash', 'gemini-1.5-pro', 'gemini-1.5-flash']);
+const DEPRECATED_MODELS = new Set([
+  'gemini-2.5-flash',
+  'gemini-2.5-pro',
+  'gemini-2.0-flash',
+  'gemini-1.5-pro',
+  'gemini-1.5-flash',
+]);
 
 export function normalizeGeminiModel(rawModel?: string | null): string {
   const m = (rawModel || '').trim().replace(/^models\//, '');
-  if (!m || DEPRECATED_MODELS.has(m)) return DEFAULT_GEMINI_MODEL;
+  if (!m || DEPRECATED_MODELS.has(m) || /^gemini-[12]\./i.test(m)) {
+    return DEFAULT_GEMINI_MODEL;
+  }
   return m;
 }
 

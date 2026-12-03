@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import {
   DEFAULT_GEMINI_MODEL,
+  normalizeGeminiModel,
   resolveUserAiConfig,
   testGeminiApiKey,
 } from '@/lib/services/gemini-ai';
@@ -13,7 +14,7 @@ export async function POST(request: NextRequest) {
 
     const config = await resolveUserAiConfig(body.email, request, explicitKey, explicitModel);
     const apiKey = explicitKey || config.apiKey;
-    const model = explicitModel || config.model || DEFAULT_GEMINI_MODEL;
+    const model = normalizeGeminiModel(explicitModel || config.model || DEFAULT_GEMINI_MODEL);
 
     if (!apiKey) {
       return NextResponse.json(

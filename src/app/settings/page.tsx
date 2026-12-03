@@ -203,11 +203,7 @@ function SettingsContent() {
   const defaultKb: AIKnowledgeBase = INITIAL_SETTINGS.aiKnowledgeBase!;
   const [geminiApiKey, setGeminiApiKey] = useState(settings?.geminiApiKey || '');
   const [showGeminiKey, setShowGeminiKey] = useState(false);
-  const [geminiModel, setGeminiModel] = useState(
-    !settings?.geminiModel || settings.geminiModel === 'gemini-2.5-pro' || settings.geminiModel === 'gemini-2.0-flash'
-      ? 'gemini-3.8-flash'
-      : settings.geminiModel
-  );
+  const geminiModel = 'gemini-3.8-flash';
   const [aiAutoHighlightEnabled, setAiAutoHighlightEnabled] = useState(
     settings?.aiAutoHighlightEnabled ?? true
   );
@@ -281,13 +277,6 @@ function SettingsContent() {
       }
       if (settings.cronSecretKey !== undefined) setCronSecret(settings.cronSecretKey);
       if (settings.geminiApiKey !== undefined) setGeminiApiKey(settings.geminiApiKey);
-      if (settings.geminiModel !== undefined) {
-        setGeminiModel(
-          !settings.geminiModel || settings.geminiModel === 'gemini-2.5-pro' || settings.geminiModel === 'gemini-2.0-flash'
-            ? 'gemini-3.8-flash'
-            : settings.geminiModel
-        );
-      }
       if (settings.aiAutoHighlightEnabled !== undefined) setAiAutoHighlightEnabled(settings.aiAutoHighlightEnabled);
       if (settings.aiMultiPageRewriteEnabled !== undefined) setAiMultiPageRewriteEnabled(settings.aiMultiPageRewriteEnabled);
       if (settings.aiKnowledgeBase) {
@@ -1272,11 +1261,16 @@ function SettingsContent() {
                 )}
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                <div className="sm:col-span-2">
-                  <label className="text-xs font-bold text-slate-700 block mb-1">
-                    Google Gemini API Key
-                  </label>
+              <div className="space-y-3">
+                <div>
+                  <div className="flex items-center justify-between gap-2 mb-1">
+                    <label className="text-xs font-bold text-slate-700 block">
+                      Google Gemini API Key
+                    </label>
+                    <span className="px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-700 border border-indigo-200 text-[10px] font-bold">
+                      Model: Gemini 3.8 Flash
+                    </span>
+                  </div>
                   <div className="relative flex items-center gap-2">
                     <div className="relative flex-1">
                       <input
@@ -1299,27 +1293,12 @@ function SettingsContent() {
                       type="button"
                       onClick={handleTestGeminiKey}
                       disabled={isTestingGemini || !geminiApiKey.trim()}
-                      className="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold transition-colors disabled:opacity-50 shrink-0 cursor-pointer"
+                      className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold transition-colors disabled:opacity-50 shrink-0 cursor-pointer"
                     >
                       {isTestingGemini ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <CheckCircle2 className="w-3.5 h-3.5" />}
                       <span>Test Key</span>
                     </button>
                   </div>
-                </div>
-
-                <div>
-                  <label className="text-xs font-bold text-slate-700 block mb-1">
-                    Gemini Model
-                  </label>
-                  <select
-                    value={geminiModel}
-                    onChange={(e) => setGeminiModel(e.target.value)}
-                    className="w-full px-3 py-2.5 rounded-xl border border-[#E2E8F0] bg-white text-xs font-semibold text-slate-800 focus:outline-none focus:border-indigo-400"
-                  >
-                    <option value="gemini-3.8-flash">Gemini 3.8 Flash (Recommended — Free Tier)</option>
-                    <option value="gemini-3.8-pro">Gemini 3.8 Pro (Deep Copy)</option>
-                    <option value="gemini-2.5-flash">Gemini 2.5 Flash (Legacy)</option>
-                  </select>
                 </div>
               </div>
 
