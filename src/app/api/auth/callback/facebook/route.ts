@@ -1,6 +1,16 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getBaseUrl } from '@/lib/utils/url';
 import { getDbPool } from '@/lib/db/mysql';
+import { parseJsonSafe, withUserDbLock } from '@/lib/utils/db-sync';
+import {
+  deduplicateAccounts,
+  deduplicatePages,
+  isSameSocialAccount,
+  isSameSocialPage,
+  mergeAccountRecord,
+  mergePageRecord,
+} from '@/lib/utils/social-dedup';
+import { SocialAccount, SocialPage } from '@/types';
 
 export async function GET(request: NextRequest) {
   let baseUrl = 'https://game.khabarmonkey.com';
@@ -196,7 +206,7 @@ export async function GET(request: NextRequest) {
       const count = Number(p.fan_count ?? p.followers_count ?? 0) || 0;
       const ig = p.instagram_business_account;
       return {
-        id: `pg_fb_${p.id || Date.now()}_${idx}`,
+        id: p.id ? `pg_fb_${p.id}` : `pg_fb_${Date.now()}_${idx}`,
         accountId: newAccountId,
         platform: 'facebook',
         pageId: String(p.id),
@@ -285,7 +295,20 @@ export async function GET(request: NextRequest) {
       }
     }
 
-    const payload = {
+    const payload: {
+      user: { id: string; name: string; avatarUrl: string };
+      accountId: string;
+      userAccessToken: string;
+      userToken: string;
+      metaAppId: string;
+      metaAppName: string;
+      authMode: string;
+      pages: SocialPage[];
+      facebookPages: SocialPage[];
+      instagramPages: SocialPage[];
+      instagramAccounts: SocialAccount[];
+      importedAt: string;
+    } = {
       user: {
         id: userData?.id || `fb_${Date.now()}`,
         name: userData?.name || 'Facebook User',
@@ -297,10 +320,10 @@ export async function GET(request: NextRequest) {
       metaAppId: effectiveMetaAppId,
       metaAppName: effectiveMetaAppName,
       authMode,
-      pages: [...normalizedPages, ...normalizedInstagramPages],
-      facebookPages: normalizedPages,
-      instagramPages: normalizedInstagramPages,
-      instagramAccounts: normalizedInstagramAccounts,
+      pages: [...(normalizedPages as SocialPage[]), ...(normalizedInstagramPages as SocialPage[])],
+      facebookPages: normalizedPages as SocialPage[],
+      instagramPages: normalizedInstagramPages as SocialPage[],
+      instagramAccounts: normalizedInstagramAccounts as SocialAccount[],
       importedAt: new Date().toISOString(),
     };
 
@@ -309,22 +332,22 @@ export async function GET(request: NextRequest) {
       try {
         const pool = getDbPool();
         if (pool) {
-          const [rows] = await pool.query<any[]>(
-            'SELECT accounts, pages, settings, page_analytics FROM app_user_data WHERE email = ? LIMIT 1',
-            [loggedInEmail]
-          );
+          await withUserDbLock(loggedInEmail, async () => {
+            const [rows] = await pool.query<any[]>(
+              'SELECT accounts, pages, settings, page_analytics FROM app_user_data WHERE email = ? LIMIT 1',
+              [loggedInEmail]
+            );
 
-          let currentAccounts: any[] = [];
-          let currentPages: any[] = [];
-          let currentSettings: any = {};
-          let currentPageAnalytics: Record<string, any> = {};
-
-          if (rows && rows.length > 0) {
-            try { currentAccounts = typeof rows[0].accounts === 'string' ? JSON.parse(rows[0].accounts) : (rows[0].accounts || []); } catch {}
-            try { currentPages = typeof rows[0].pages === 'string' ? JSON.parse(rows[0].pages) : (rows[0].pages || []); } catch {}
-            try { currentSettings = typeof rows[0].settings === 'string' ? JSON.parse(rows[0].settings) : (rows[0].settings || {}); } catch {}
-            try { currentPageAnalytics = typeof rows[0].page_analytics === 'string' ? JSON.parse(rows[0].page_analytics) : (rows[0].page_analytics || {}); } catch {}
-          }
+            const currentAccounts =
+              rows && rows.length > 0 ? parseJsonSafe<any[]>(rows[0].accounts, []) : [];
+            const currentPages =
+              rows && rows.length > 0 ? parseJsonSafe<any[]>(rows[0].pages, []) : [];
+            const currentSettings =
+              rows && rows.length > 0 ? parseJsonSafe<Record<string, any>>(rows[0].settings, {}) : {};
+            const currentPageAnalytics =
+              rows && rows.length > 0
+                ? parseJsonSafe<Record<string, any>>(rows[0].page_analytics, {})
+                : {};
 
           const newAccount = {
             id: newAccountId,
@@ -347,30 +370,68 @@ export async function GET(request: NextRequest) {
             metaAppName: effectiveMetaAppName,
           }));
 
-          // 1. Account Filtering:
-          // Keep accounts from other platforms, and Facebook/Instagram accounts from OTHER Meta Apps
-          const remainingAccounts = currentAccounts.filter((a: any) => {
+          // 1. Account Filtering & Deduplication (keep stable account IDs if reconnecting):
+          const currentAccDeduped = deduplicateAccounts(currentAccounts as SocialAccount[]);
+          const matchedExistingFbAcc = currentAccDeduped.find((a) =>
+            isSameSocialAccount(a, newAccount as SocialAccount)
+          );
+          const finalFbAccount = matchedExistingFbAcc
+            ? mergeAccountRecord(matchedExistingFbAcc, newAccount as SocialAccount)
+            : (newAccount as SocialAccount);
+
+          const mergedIgAccounts = (normalizedInstagramAccounts as SocialAccount[]).map((igAcc) => {
+            const match = currentAccDeduped.find((a) => isSameSocialAccount(a, igAcc));
+            return match ? mergeAccountRecord(match, igAcc) : igAcc;
+          });
+
+          const remainingAccounts = currentAccDeduped.filter((a) => {
+            if (isSameSocialAccount(a, finalFbAccount)) return false;
+            if (mergedIgAccounts.some((igAcc) => isSameSocialAccount(a, igAcc))) return false;
             if (a.platform !== 'facebook' && a.platform !== 'instagram') return true;
             if (a.platform === 'facebook' && a.accountId === payload.user.id) return false;
             if (effectiveMetaAppId && a.metaAppId === effectiveMetaAppId) return false;
             if (!a.metaAppId) return false;
             return true;
           });
-          const updatedAccounts = [newAccount, ...normalizedInstagramAccounts, ...remainingAccounts];
+          const updatedAccounts = deduplicateAccounts([
+            finalFbAccount,
+            ...mergedIgAccounts,
+            ...remainingAccounts,
+          ]);
 
-          // 2. Page Filtering (Authoritative Replace for this App / Account):
-          // Keep non-facebook and non-instagram pages, and keep pages from OTHER Meta Apps.
-          const remainingPages = currentPages.filter((p: any) => {
+          // 2. Page Filtering & Deduplication (preserve existing page.id so automations stay linked, and prevent duplicates across Meta Apps):
+          const currentPagesDeduped = deduplicatePages(currentPages as SocialPage[]);
+          const mergedFbPages = (newPagesToAdd as SocialPage[]).map((np) => {
+            const fixedNp = { ...np, accountId: finalFbAccount.id };
+            const match = currentPagesDeduped.find((ep) => isSameSocialPage(ep, fixedNp));
+            return match ? mergePageRecord(match, fixedNp) : fixedNp;
+          });
+          const mergedIgPages = (normalizedInstagramPages as SocialPage[]).map((igPg) => {
+            const matchedAcc = mergedIgAccounts.find((a) => isSameSocialAccount(a, { platform: 'instagram', accountId: igPg.pageId, name: igPg.name }));
+            const fixedIg = { ...igPg, accountId: matchedAcc?.id || igPg.accountId };
+            const match = currentPagesDeduped.find((ep) => isSameSocialPage(ep, fixedIg));
+            return match ? mergePageRecord(match, fixedIg) : fixedIg;
+          });
+
+          const incomingAllPages = deduplicatePages([...mergedFbPages, ...mergedIgPages]);
+          const remainingPages = currentPagesDeduped.filter((p) => {
+            if (incomingAllPages.some((np) => isSameSocialPage(p, np))) return false;
             if (p.platform !== 'facebook' && p.platform !== 'instagram') return true;
             if (p.metaAppId && effectiveMetaAppId && p.metaAppId !== effectiveMetaAppId) {
               return true;
             }
             return false;
           });
-          const updatedPages = [...newPagesToAdd, ...normalizedInstagramPages, ...remainingPages];
+          const updatedPages = deduplicatePages([...incomingAllPages, ...remainingPages]);
+
+          payload.accountId = finalFbAccount.id;
+          payload.pages = incomingAllPages;
+          payload.facebookPages = mergedFbPages;
+          payload.instagramPages = mergedIgPages;
+          payload.instagramAccounts = mergedIgAccounts;
 
           // Generate baseline analytics snapshot so /analytics is never 0/blank for FB & IG
-          [...normalizedPages, ...normalizedInstagramPages].forEach((p: any) => {
+          incomingAllPages.forEach((p: any) => {
             const count = p.followersCount || p.fanCount || 100;
             const reach = Math.max(50, Math.round(count * 2.5));
             const views = Math.max(80, Math.round(count * 3.8));
@@ -452,10 +513,24 @@ export async function GET(request: NextRequest) {
           if (appSecret) currentSettings.metaAppSecret = appSecret;
 
           await pool.query(
-            'UPDATE app_user_data SET accounts = ?, pages = ?, page_analytics = ?, settings = ? WHERE email = ?',
-            [JSON.stringify(updatedAccounts), JSON.stringify(updatedPages), JSON.stringify(cleanedPageAnalytics), JSON.stringify(currentSettings), loggedInEmail]
+            `INSERT INTO app_user_data (email, accounts, pages, page_analytics, settings, updated_at)
+             VALUES (?, ?, ?, ?, ?, NOW())
+             ON DUPLICATE KEY UPDATE
+               accounts = VALUES(accounts),
+               pages = VALUES(pages),
+               page_analytics = VALUES(page_analytics),
+               settings = VALUES(settings),
+               updated_at = NOW()`,
+            [
+              loggedInEmail,
+              JSON.stringify(updatedAccounts),
+              JSON.stringify(updatedPages),
+              JSON.stringify(cleanedPageAnalytics),
+              JSON.stringify(currentSettings),
+            ]
           );
-          console.log(`[Facebook Auth Callback] Synced ${normalizedPages.length} pages directly to MySQL for ${loggedInEmail}`);
+          console.log(`[Facebook Auth Callback] Synced ${incomingAllPages.length} pages directly to MySQL for ${loggedInEmail}`);
+          });
         }
       } catch (dbSyncErr) {
         console.warn('[Facebook Auth Callback] Background DB sync warning:', dbSyncErr);

@@ -351,14 +351,16 @@ function SettingsContent() {
       // Create Parent Account
       const primaryPage = verifiedPages[0];
       const newAcc = addAccount('facebook', `${primaryPage.name} (Meta Account)`, {
+        accountId: primaryPage.id,
         accessToken: directToken.trim(),
         avatarUrl: primaryPage.avatarUrl || '/icons/social/facebook.png',
         fanCount: primaryPage.fanCount,
+        skipAutoPage: true,
       });
 
       // Add all discovered pages
       const pagesToAdd: SocialPage[] = verifiedPages.map((p: any, idx: number) => ({
-        id: `pg_fb_${Date.now()}_${idx}`,
+        id: `pg_fb_${p.id || Date.now()}_${idx}`,
         accountId: newAcc.id,
         platform: 'facebook',
         pageId: p.id,
@@ -415,12 +417,14 @@ function SettingsContent() {
 
       const ch = data.channel;
       const newAcc = addAccount('youtube', `${ch.name} (YouTube Account)`, {
+        accountId: ch.id,
         avatarUrl: ch.avatarUrl || '/icons/social/youtube.png',
         fanCount: ch.subscriberCount,
+        skipAutoPage: true,
       });
 
       const pageToAdd: SocialPage = {
-        id: `pg_yt_${Date.now()}`,
+        id: `pg_yt_${ch.id || Date.now()}`,
         accountId: newAcc.id,
         platform: 'youtube',
         pageId: ch.id,

@@ -1,5 +1,14 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getDbPool } from '@/lib/db/mysql';
+import { parseJsonSafe, withUserDbLock } from '@/lib/utils/db-sync';
+import {
+  deduplicateAccounts,
+  deduplicatePages,
+  isSameSocialAccount,
+  isSameSocialPage,
+  mergeAccountRecord,
+  mergePageRecord,
+} from '@/lib/utils/social-dedup';
 import { SocialAccount, SocialPage } from '@/types';
 
 export async function POST(request: NextRequest) {
@@ -147,89 +156,87 @@ export async function POST(request: NextRequest) {
       try {
         const pool = getDbPool();
         if (pool) {
-          const [rows] = await pool.query<any[]>(
-            'SELECT accounts, pages FROM app_user_data WHERE email = ? LIMIT 1',
-            [loggedInEmail]
-          );
+          await withUserDbLock(loggedInEmail, async () => {
+            const [rows] = await pool.query<any[]>(
+              'SELECT accounts, pages FROM app_user_data WHERE email = ? LIMIT 1',
+              [loggedInEmail]
+            );
 
-          let currentAccounts: SocialAccount[] = [];
-          let currentPages: SocialPage[] = [];
+            const currentAccounts = deduplicateAccounts(
+              rows && rows.length > 0 ? parseJsonSafe<SocialAccount[]>(rows[0].accounts, []) : []
+            );
+            const currentPages = deduplicatePages(
+              rows && rows.length > 0 ? parseJsonSafe<SocialPage[]>(rows[0].pages, []) : []
+            );
 
-          if (rows && rows.length > 0) {
-            try {
-              currentAccounts =
-                typeof rows[0].accounts === 'string'
-                  ? JSON.parse(rows[0].accounts)
-                  : rows[0].accounts || [];
-            } catch {}
-            try {
-              currentPages =
-                typeof rows[0].pages === 'string'
-                  ? JSON.parse(rows[0].pages)
-                  : rows[0].pages || [];
-            } catch {}
-          }
+            const candidateAcc: SocialAccount = {
+              id: `acc_youtube_${channelResult!.id || Date.now()}`,
+              platform: 'youtube',
+              accountId: channelResult!.id,
+              name: `${channelResult!.name} (YouTube Account)`,
+              avatarUrl: channelResult!.avatarUrl || '/icons/social/youtube.png',
+              status: 'active',
+              tokenExpiresAt: new Date(Date.now() + 60 * 24 * 3600 * 1000).toISOString(),
+              lastCheckedAt: new Date().toISOString(),
+            };
 
-          const newAccountId = `acc_youtube_${Date.now()}`;
-          const existingAccIdx = currentAccounts.findIndex(
-            (a) =>
-              a.platform === 'youtube' &&
-              (a.accountId === channelResult!.id || a.name?.toLowerCase().includes(channelResult!.name.toLowerCase()))
-          );
+            const existingAccIdx = currentAccounts.findIndex((a) =>
+              isSameSocialAccount(a, candidateAcc)
+            );
+            const ytAccount =
+              existingAccIdx >= 0
+                ? mergeAccountRecord(currentAccounts[existingAccIdx]!, candidateAcc)
+                : candidateAcc;
 
-          const ytAccount: SocialAccount = {
-            id: existingAccIdx >= 0 ? currentAccounts[existingAccIdx]!.id : newAccountId,
-            platform: 'youtube',
-            accountId: channelResult.id,
-            name: `${channelResult.name} (YouTube Account)`,
-            avatarUrl: channelResult.avatarUrl || '/icons/social/youtube.png',
-            status: 'active',
-            tokenExpiresAt: new Date(Date.now() + 60 * 24 * 3600 * 1000).toISOString(),
-            lastCheckedAt: new Date().toISOString(),
-          };
+            const updatedAccounts = deduplicateAccounts(
+              existingAccIdx >= 0
+                ? currentAccounts.map((a, idx) => (idx === existingAccIdx ? ytAccount : a))
+                : [ytAccount, ...currentAccounts]
+            );
 
-          const updatedAccounts =
-            existingAccIdx >= 0
-              ? currentAccounts.map((a, idx) => (idx === existingAccIdx ? ytAccount : a))
-              : [ytAccount, ...currentAccounts];
+            const targetUrl = channelResult!.customUrl
+              ? `https://youtube.com/${channelResult!.customUrl.startsWith('@') ? channelResult!.customUrl : '@' + channelResult!.customUrl}`
+              : channelResult!.id.startsWith('UC')
+              ? `https://youtube.com/channel/${channelResult!.id}`
+              : `https://youtube.com`;
 
-          const existingPageIdx = currentPages.findIndex(
-            (p) =>
-              p.platform === 'youtube' &&
-              (p.pageId === channelResult!.id || p.name?.toLowerCase() === channelResult!.name.toLowerCase())
-          );
+            const candidatePage: SocialPage = {
+              id: `pg_yt_${channelResult!.id || Date.now()}`,
+              accountId: ytAccount.id,
+              platform: 'youtube',
+              pageId: channelResult!.id,
+              name: channelResult!.name,
+              avatarUrl: channelResult!.avatarUrl || '/icons/social/youtube.png',
+              fanCount: channelResult!.subscriberCount || 0,
+              isActive: true,
+              targetUrl,
+              category: 'YouTube Shorts',
+              permissions: ['youtube.upload', 'youtube.readonly'],
+              lastCheckedAt: new Date().toISOString(),
+            };
 
-          const targetUrl = channelResult.customUrl
-            ? `https://youtube.com/${channelResult.customUrl.startsWith('@') ? channelResult.customUrl : '@' + channelResult.customUrl}`
-            : channelResult.id.startsWith('UC')
-            ? `https://youtube.com/channel/${channelResult.id}`
-            : `https://youtube.com`;
+            const existingPageIdx = currentPages.findIndex((p) =>
+              isSameSocialPage(p, candidatePage)
+            );
+            const ytPage =
+              existingPageIdx >= 0
+                ? mergePageRecord(currentPages[existingPageIdx]!, candidatePage)
+                : candidatePage;
 
-          const ytPage: SocialPage = {
-            id: existingPageIdx >= 0 ? currentPages[existingPageIdx]!.id : `pg_yt_${Date.now()}`,
-            accountId: ytAccount.id,
-            platform: 'youtube',
-            pageId: channelResult.id,
-            name: channelResult.name,
-            avatarUrl: channelResult.avatarUrl || '/icons/social/youtube.png',
-            fanCount: channelResult.subscriberCount || 0,
-            isActive: true,
-            targetUrl,
-            category: 'YouTube Shorts',
-            permissions: ['youtube.upload', 'youtube.readonly'],
-            lastCheckedAt: new Date().toISOString(),
-          };
+            const updatedPages = deduplicatePages(
+              existingPageIdx >= 0
+                ? currentPages.map((p, idx) => (idx === existingPageIdx ? ytPage : p))
+                : [...currentPages, ytPage]
+            );
 
-          const updatedPages =
-            existingPageIdx >= 0
-              ? currentPages.map((p, idx) => (idx === existingPageIdx ? ytPage : p))
-              : [...currentPages, ytPage];
-
-          await pool.query(
-            'UPDATE app_user_data SET accounts = ?, pages = ?, updated_at = NOW() WHERE email = ?',
-            [JSON.stringify(updatedAccounts), JSON.stringify(updatedPages), loggedInEmail]
-          );
-          console.log(`[YouTube Direct Connect] Synced channel "${channelResult.name}" directly to MySQL for ${loggedInEmail}`);
+            await pool.query(
+              `INSERT INTO app_user_data (email, accounts, pages, updated_at)
+               VALUES (?, ?, ?, NOW())
+               ON DUPLICATE KEY UPDATE accounts = VALUES(accounts), pages = VALUES(pages), updated_at = NOW()`,
+              [loggedInEmail, JSON.stringify(updatedAccounts), JSON.stringify(updatedPages)]
+            );
+            console.log(`[YouTube Direct Connect] Synced channel "${channelResult!.name}" directly to MySQL for ${loggedInEmail}`);
+          });
         }
       } catch (dbErr) {
         console.warn('[YouTube Direct Connect] Database sync warning:', dbErr);

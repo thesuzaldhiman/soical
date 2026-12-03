@@ -78,6 +78,8 @@ function AccountsContent() {
     syncWordPressCategories,
     clearAllData,
     loadDemoData,
+    isHydrated,
+    isCloudLoaded,
   } = useApp();
 
   // Selected account for deep page management modal (specifically for Facebook Pages)
@@ -166,7 +168,7 @@ function AccountsContent() {
 
   // Check for pending imported pages from Facebook OAuth callback
   useEffect(() => {
-    if (typeof window === 'undefined') return;
+    if (typeof window === 'undefined' || !isHydrated || !isCloudLoaded) return;
 
     let parsed: any = null;
 
@@ -237,7 +239,7 @@ function AccountsContent() {
         console.error('Failed importing pending Facebook pages:', e);
       }
     }
-  }, [syncFacebookPages]);
+  }, [isHydrated, isCloudLoaded]);
 
   // Check for Instagram success URL param
   useEffect(() => {
@@ -249,7 +251,7 @@ function AccountsContent() {
 
   // Check for pending imported YouTube channel from OAuth callback
   useEffect(() => {
-    if (typeof window === 'undefined') return;
+    if (typeof window === 'undefined' || !isHydrated || !isCloudLoaded) return;
 
     let parsed: any = null;
 
@@ -288,27 +290,38 @@ function AccountsContent() {
       try {
         const ch = parsed.channel;
         const newAcc = addAccount('youtube', `${ch.name} (YouTube Account)`, {
+          id: parsed.accountId,
+          accountId: ch.id,
           accessToken: parsed.accessToken,
+          refreshToken: parsed.refreshToken,
           avatarUrl: ch.avatarUrl || '/icons/social/youtube.png',
           fanCount: ch.subscriberCount,
+          skipAutoPage: true,
         });
 
-        const pageToAdd: SocialPage = {
-          id: `pg_yt_${Date.now()}`,
-          accountId: newAcc.id,
-          platform: 'youtube',
-          pageId: ch.id,
-          name: ch.name,
-          avatarUrl: ch.avatarUrl || '/icons/social/youtube.png',
-          fanCount: ch.subscriberCount || 0,
-          isActive: true,
-          accessToken: parsed.accessToken,
-          targetUrl: ch.customUrl
-            ? `https://youtube.com/${ch.customUrl}`
-            : `https://youtube.com/channel/${ch.id}`,
-          category: 'YouTube Shorts',
-          permissions: ['youtube.upload', 'youtube.readonly'],
-        };
+        const pageToAdd: SocialPage = parsed.page
+          ? {
+              ...parsed.page,
+              accountId: newAcc.id,
+              accessToken: parsed.accessToken || parsed.page.accessToken,
+              isActive: true,
+            }
+          : {
+              id: `pg_yt_${ch.id || Date.now()}`,
+              accountId: newAcc.id,
+              platform: 'youtube',
+              pageId: ch.id,
+              name: ch.name,
+              avatarUrl: ch.avatarUrl || '/icons/social/youtube.png',
+              fanCount: ch.subscriberCount || 0,
+              isActive: true,
+              accessToken: parsed.accessToken,
+              targetUrl: ch.customUrl
+                ? `https://youtube.com/${ch.customUrl.startsWith('@') ? ch.customUrl : '@' + ch.customUrl}`
+                : `https://youtube.com/channel/${ch.id}`,
+              category: 'YouTube Shorts',
+              permissions: ['youtube.upload', 'youtube.readonly'],
+            };
 
         addPages([pageToAdd]);
         setConnectSuccess(`Successfully connected "${ch.name}" via YouTube OAuth!`);
@@ -316,7 +329,7 @@ function AccountsContent() {
         console.error('Failed importing pending YouTube channel:', e);
       }
     }
-  }, [addAccount, addPages]);
+  }, [isHydrated, isCloudLoaded]);
 
   const handleCopyUri = () => {
     navigator.clipboard.writeText(redirectUriMap[connectPlatformChoice]);
@@ -402,16 +415,18 @@ function AccountsContent() {
 
       const primaryPage = verifiedPages[0];
       const newAcc = addAccount('facebook', `${primaryPage.name} (${effAppName})`, {
+        accountId: primaryPage.id,
         accessToken: fbAccessToken.trim(),
         avatarUrl: primaryPage.avatarUrl || '/icons/social/facebook.png',
         fanCount: primaryPage.fanCount,
         metaAppId: effAppId,
         metaAppName: effAppName,
+        skipAutoPage: true,
       });
 
       // Add all discovered pages
       const pagesToAdd: SocialPage[] = verifiedPages.map((p: any, idx: number) => ({
-        id: `pg_fb_${Date.now()}_${idx}`,
+        id: `pg_fb_${p.id || Date.now()}_${idx}`,
         accountId: newAcc.id,
         platform: 'facebook',
         pageId: p.id,
@@ -471,12 +486,14 @@ function AccountsContent() {
 
       const ch = data.channel;
       const newAcc = addAccount('youtube', `${ch.name} (YouTube Account)`, {
+        accountId: ch.id,
         avatarUrl: ch.avatarUrl || '/icons/social/youtube.png',
         fanCount: ch.subscriberCount,
+        skipAutoPage: true,
       });
 
       const pageToAdd: SocialPage = {
-        id: `pg_yt_${Date.now()}`,
+        id: `pg_yt_${ch.id || Date.now()}`,
         accountId: newAcc.id,
         platform: 'youtube',
         pageId: ch.id,

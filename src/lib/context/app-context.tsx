@@ -2,6 +2,14 @@
 
 import React, { createContext, useContext, useState, useEffect, useRef, useCallback } from 'react';
 import {
+  deduplicateAccounts,
+  deduplicatePages,
+  isSameSocialAccount,
+  isSameSocialPage,
+  mergeAccountRecord,
+  mergePageRecord,
+} from '@/lib/utils/social-dedup';
+import {
   User,
   Workspace,
   SocialAccount,
@@ -69,13 +77,16 @@ interface AppContextType {
   automations: AutomationFeed[];
   settings: AppSettings;
   isHydrated: boolean;
+  isCloudLoaded: boolean;
 
   // Actions
   addAccount: (
     platform: Platform,
     name: string,
     extra?: {
+      id?: string;
       accessToken?: string;
+      refreshToken?: string;
       botToken?: string;
       chatId?: string;
       avatarUrl?: string;
@@ -90,6 +101,7 @@ interface AppContextType {
       wpCategories?: WordPressCategory[];
       metaAppId?: string;
       metaAppName?: string;
+      skipAutoPage?: boolean;
     }
   ) => SocialAccount;
   syncFacebookPages: (
@@ -245,6 +257,7 @@ export const FALLBACK_APP_CONTEXT: AppContextType = {
   automations: INITIAL_AUTOMATIONS,
   settings: INITIAL_SETTINGS,
   isHydrated: true,
+  isCloudLoaded: true,
   addAccount: () => ({
     id: '',
     platform: 'facebook',
@@ -730,6 +743,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           return p;
         });
       }
+      healedPages = deduplicatePages(healedPages);
     }
 
     let cleanedAccs: SocialAccount[] = [];
@@ -776,6 +790,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           return a;
         });
       }
+      cleanedAccs = deduplicateAccounts(cleanedAccs);
     }
 
     const loadedCategories = Array.isArray(db.categories) ? db.categories : INITIAL_CATEGORIES;
@@ -1371,7 +1386,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     platform: Platform,
     name: string,
     extra?: {
+      id?: string;
       accessToken?: string;
+      refreshToken?: string;
       botToken?: string;
       chatId?: string;
       avatarUrl?: string;
@@ -1386,16 +1403,18 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       wpCategories?: WordPressCategory[];
       metaAppId?: string;
       metaAppName?: string;
+      skipAutoPage?: boolean;
     }
   ): SocialAccount => {
-    const newAcc: SocialAccount = {
-      id: `acc_${platform}_${Date.now()}`,
+    const incomingAcc: SocialAccount = {
+      id: extra?.id || `acc_${platform}_${Date.now()}`,
       platform,
       accountId: extra?.accountId || extra?.chatId || extra?.pageId || `ext_${Date.now()}`,
       name,
       avatarUrl: extra?.avatarUrl || `/icons/social/${platform}.png`,
       status: 'active',
       accessToken: extra?.accessToken,
+      refreshToken: extra?.refreshToken,
       botToken: extra?.botToken,
       siteUrl: extra?.siteUrl,
       wpUsername: extra?.wpUsername,
@@ -1408,18 +1427,29 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       tokenExpiresAt: new Date(Date.now() + 60 * 24 * 3600 * 1000).toISOString(),
       lastCheckedAt: new Date().toISOString(),
     };
-    const nextAccounts = [newAcc, ...accountsRef.current];
-    let nextPages = pagesRef.current;
 
-    // If direct page credentials provided, auto-add destination
-    if (extra?.chatId || extra?.pageId || extra?.accessToken || extra?.botToken || extra?.siteUrl) {
-      const newPage: SocialPage = {
+    const currentAccounts = deduplicateAccounts(accountsRef.current);
+    const matchIdx = currentAccounts.findIndex((existing) => isSameSocialAccount(existing, incomingAcc));
+    const resolvedAcc =
+      matchIdx >= 0 ? mergeAccountRecord(currentAccounts[matchIdx]!, incomingAcc) : incomingAcc;
+
+    const nextAccounts = deduplicateAccounts(
+      matchIdx >= 0
+        ? currentAccounts.map((a, idx) => (idx === matchIdx ? resolvedAcc : a))
+        : [resolvedAcc, ...currentAccounts]
+    );
+
+    let nextPages = deduplicatePages(pagesRef.current);
+
+    // Only auto-create destination for Telegram/WordPress or explicit pageId calls — never create phantom pid_* duplicates when caller calls addPages() right after!
+    if (!extra?.skipAutoPage && (extra?.chatId || extra?.pageId || extra?.botToken || extra?.siteUrl)) {
+      const candidatePage: SocialPage = {
         id: `pg_${Date.now()}`,
-        accountId: newAcc.id,
+        accountId: resolvedAcc.id,
         platform,
         pageId: extra?.chatId || extra?.pageId || `pid_${Date.now()}`,
         name,
-        avatarUrl: newAcc.avatarUrl,
+        avatarUrl: resolvedAcc.avatarUrl,
         fanCount: extra?.fanCount || 0,
         isActive: true,
         category: `${platform.toUpperCase()} Target`,
@@ -1434,7 +1464,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         metaAppName: extra?.metaAppName,
         bridgeType: extra?.bridgeType,
         wpCategories: extra?.wpCategories || [],
-        targetUrl: extra?.siteUrl || (extra?.chatId?.startsWith('@') ? `https://t.me/${extra.chatId.replace('@', '')}` : undefined),
+        targetUrl:
+          extra?.siteUrl ||
+          (extra?.chatId?.startsWith('@') ? `https://t.me/${extra.chatId.replace('@', '')}` : undefined),
         permissions:
           platform === 'telegram'
             ? ['post_messages', 'send_media']
@@ -1442,39 +1474,37 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
             ? ['publish_posts', 'manage_categories']
             : ['pages_manage_posts', 'pages_read_engagement'],
       };
-      nextPages = [...pagesRef.current, newPage];
+      const existingPgIdx = nextPages.findIndex((p) => isSameSocialPage(p, candidatePage));
+      if (existingPgIdx >= 0) {
+        nextPages = deduplicatePages(
+          nextPages.map((p, idx) =>
+            idx === existingPgIdx ? mergePageRecord(p, candidatePage) : p
+          )
+        );
+      } else {
+        nextPages = deduplicatePages([...nextPages, candidatePage]);
+      }
     }
 
     commitAccountsAndPages(nextAccounts, nextPages);
-    return newAcc;
+    return resolvedAcc;
   };
 
   const addPages = (pagesToAdd: SocialPage[]) => {
     const sanitizedIncoming = sanitizePages(pagesToAdd);
-    const incomingMap = new Map<string, SocialPage>();
-    sanitizedIncoming.forEach((p) => incomingMap.set(p.pageId, p));
+    let workingPages = deduplicatePages(pagesRef.current);
 
-    const updatedPrev = pagesRef.current.map((existing) => {
-      const incoming = incomingMap.get(existing.pageId);
-      if (incoming) {
-        incomingMap.delete(existing.pageId);
-        return {
-          ...existing,
-          platform: incoming.platform || existing.platform || 'facebook',
-          accessToken: incoming.accessToken || existing.accessToken,
-          name: incoming.name || existing.name,
-          avatarUrl: incoming.avatarUrl || existing.avatarUrl,
-          fanCount: incoming.fanCount ?? existing.fanCount,
-          followersCount: incoming.followersCount ?? existing.followersCount,
-          lastCheckedAt: incoming.lastCheckedAt || new Date().toISOString(),
-        };
+    for (const incoming of sanitizedIncoming) {
+      const matchIdx = workingPages.findIndex((existing) => isSameSocialPage(existing, incoming));
+      if (matchIdx >= 0) {
+        workingPages[matchIdx] = mergePageRecord(workingPages[matchIdx]!, incoming);
+      } else {
+        workingPages.push(incoming);
       }
-      return existing;
-    });
+    }
 
-    const fresh = Array.from(incomingMap.values());
-    const nextPages = [...updatedPrev, ...fresh];
-    commitAccountsAndPages(accountsRef.current, nextPages);
+    const nextPages = deduplicatePages(workingPages);
+    commitAccountsAndPages(deduplicateAccounts(accountsRef.current), nextPages);
     setTimeout(() => syncPageLiveFollowers(), 300);
   };
 
@@ -1492,7 +1522,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     newPages: SocialPage[]
   ): SocialAccount => {
     const newAccountId = accountPayload.id || `acc_facebook_${Date.now()}`;
-    const newAccount: SocialAccount = {
+    const incomingAccount: SocialAccount = {
       id: newAccountId,
       platform: 'facebook',
       accountId: accountPayload.accountId,
@@ -1506,46 +1536,56 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       metaAppName: accountPayload.metaAppName,
     };
 
-    const nextAccounts = [
-      newAccount,
-      ...accountsRef.current.filter((a) => {
-        if (a.platform !== 'facebook') return true;
-        if (a.accountId === accountPayload.accountId) return false;
-        if (accountPayload.metaAppId && a.metaAppId === accountPayload.metaAppId) return false;
-        if (!a.metaAppId) return false;
-        return true;
-      }),
-    ];
+    const existingAccounts = deduplicateAccounts(accountsRef.current);
+    const matchedAcc = existingAccounts.find((a) => isSameSocialAccount(a, incomingAccount));
+    const resolvedAccount = matchedAcc ? mergeAccountRecord(matchedAcc, incomingAccount) : incomingAccount;
 
+    const remainingAccounts = existingAccounts.filter((a) => {
+      if (isSameSocialAccount(a, resolvedAccount)) return false;
+      if (a.platform !== 'facebook') return true;
+      if (a.accountId === accountPayload.accountId) return false;
+      if (accountPayload.metaAppId && a.metaAppId === accountPayload.metaAppId) return false;
+      if (!a.metaAppId) return false;
+      return true;
+    });
+    const nextAccounts = deduplicateAccounts([resolvedAccount, ...remainingAccounts]);
+
+    const existingPages = deduplicatePages(pagesRef.current);
     const sanitizedIncoming = sanitizePages(
       newPages.map((p, idx) => {
         const isIg = p.platform === 'instagram' || p.id?.includes('ig') || p.targetUrl?.includes('instagram');
         const plat = isIg ? 'instagram' : 'facebook';
         const defaultPrefix = isIg ? 'pg_ig_' : 'pg_fb_';
-        return {
+        const candidate: SocialPage = {
           ...p,
-          id: p.id && !p.id.startsWith('pg_') ? `${defaultPrefix}${p.pageId || p.id}_${Date.now()}` : (p.id || `${defaultPrefix}${Date.now()}_${idx}`),
-          accountId: p.accountId || newAccountId,
+          id:
+            p.id && !p.id.startsWith('pg_')
+              ? `${defaultPrefix}${p.pageId || p.id}`
+              : p.id || `${defaultPrefix}${p.pageId || Date.now()}_${idx}`,
+          accountId: p.accountId || resolvedAccount.id,
           platform: plat,
           metaAppId: p.metaAppId || accountPayload.metaAppId,
           metaAppName: p.metaAppName || accountPayload.metaAppName,
           isActive: true,
         };
+        const prevMatch = existingPages.find((ep) => isSameSocialPage(ep, candidate));
+        return prevMatch ? mergePageRecord(prevMatch, candidate) : candidate;
       })
     );
 
-    const remainingOtherPages = pagesRef.current.filter((p) => {
-      if (p.platform !== 'facebook' && p.platform !== 'instagram') return true;
-      if (p.metaAppId && accountPayload.metaAppId && p.metaAppId !== accountPayload.metaAppId) {
+    const remainingOtherPages = existingPages.filter((ep) => {
+      if (sanitizedIncoming.some((np) => isSameSocialPage(ep, np))) return false;
+      if (ep.platform !== 'facebook' && ep.platform !== 'instagram') return true;
+      if (ep.metaAppId && accountPayload.metaAppId && ep.metaAppId !== accountPayload.metaAppId) {
         return true;
       }
       return false;
     });
-    const nextPages = [...sanitizedIncoming, ...remainingOtherPages];
+    const nextPages = deduplicatePages([...sanitizedIncoming, ...remainingOtherPages]);
 
     commitAccountsAndPages(nextAccounts, nextPages);
     setTimeout(() => syncPageLiveFollowers(), 300);
-    return newAccount;
+    return resolvedAccount;
   };
 
   const updatePage = (id: string, pageData: Partial<SocialPage>) => {
@@ -4584,6 +4624,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         automations,
         settings,
         isHydrated,
+        isCloudLoaded,
         addAccount,
         syncFacebookPages,
         renameMetaApp,
