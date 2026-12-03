@@ -1,6 +1,6 @@
-import { NextRequest, NextResponse } from 'next/server';
+import { NextRequest } from 'next/server';
 import { getDbPool, initDbTables } from '@/lib/db/mysql';
-import { parseJsonSafe, resolveRequestEmail, withUserDbLock } from '@/lib/utils/db-sync';
+import { noStoreJson, parseJsonSafe, resolveRequestEmail, withUserDbLock } from '@/lib/utils/db-sync';
 
 /**
  * GET /api/accounts?email=...
@@ -9,12 +9,12 @@ import { parseJsonSafe, resolveRequestEmail, withUserDbLock } from '@/lib/utils/
 export async function GET(request: NextRequest) {
   const email = resolveRequestEmail(request);
   if (!email) {
-    return NextResponse.json({ success: false, error: 'Valid email parameter required' }, { status: 400 });
+    return noStoreJson({ success: false, error: 'Valid email parameter required' }, 400);
   }
 
   const pool = getDbPool();
   if (!pool) {
-    return NextResponse.json({ success: true, accounts: null, pages: null, source: 'no_db_configured' });
+    return noStoreJson({ success: true, accounts: null, pages: null, source: 'no_db_configured' });
   }
 
   try {
@@ -25,13 +25,13 @@ export async function GET(request: NextRequest) {
     );
 
     if (!rows || rows.length === 0) {
-      return NextResponse.json({ success: true, accounts: [], pages: [], source: 'mysql_empty' });
+      return noStoreJson({ success: true, accounts: [], pages: [], source: 'mysql_empty' });
     }
 
     const accounts = parseJsonSafe<any[]>(rows[0].accounts, []);
     const pages = parseJsonSafe<any[]>(rows[0].pages, []);
 
-    return NextResponse.json({
+    return noStoreJson({
       success: true,
       accounts,
       pages,
@@ -41,7 +41,7 @@ export async function GET(request: NextRequest) {
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : 'Database query error';
     console.error('[Accounts API GET] Error:', message);
-    return NextResponse.json({ success: false, error: message }, { status: 500 });
+    return noStoreJson({ success: false, error: message }, 500);
   }
 }
 
@@ -50,12 +50,12 @@ async function upsertAccountsHandler(request: NextRequest) {
     const body = await request.json();
     const email = resolveRequestEmail(request, body.email);
     if (!email) {
-      return NextResponse.json({ success: false, error: 'Valid email required' }, { status: 400 });
+      return noStoreJson({ success: false, error: 'Valid email required' }, 400);
     }
 
     const pool = getDbPool();
     if (!pool) {
-      return NextResponse.json({
+      return noStoreJson({
         success: true,
         synced: false,
         accounts: Array.isArray(body.accounts) ? body.accounts : [],
@@ -88,7 +88,7 @@ async function upsertAccountsHandler(request: NextRequest) {
       return { accounts: finalAccounts, pages: finalPages };
     });
 
-    return NextResponse.json({
+    return noStoreJson({
       success: true,
       synced: true,
       accounts: saved.accounts,
@@ -98,7 +98,7 @@ async function upsertAccountsHandler(request: NextRequest) {
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : 'Database save error';
     console.error('[Accounts API POST] Error:', message);
-    return NextResponse.json({ success: false, error: message }, { status: 500 });
+    return noStoreJson({ success: false, error: message }, 500);
   }
 }
 
@@ -130,7 +130,7 @@ export async function DELETE(request: NextRequest) {
     const searchParams = request.nextUrl.searchParams;
     const email = resolveRequestEmail(request, body.email);
     if (!email) {
-      return NextResponse.json({ success: false, error: 'Valid email required' }, { status: 400 });
+      return noStoreJson({ success: false, error: 'Valid email required' }, 400);
     }
 
     const pageId = String(body.pageId || searchParams.get('pageId') || '').trim();
@@ -139,15 +139,15 @@ export async function DELETE(request: NextRequest) {
     const clearAll = Boolean(body.clearAll || searchParams.get('clearAll') === 'true');
 
     if (!pageId && !accountId && !platform && !clearAll) {
-      return NextResponse.json(
+      return noStoreJson(
         { success: false, error: 'pageId, accountId, platform, or clearAll required' },
-        { status: 400 }
+        400
       );
     }
 
     const pool = getDbPool();
     if (!pool) {
-      return NextResponse.json({ success: true, synced: false, accounts: [], pages: [], message: 'DB not connected' });
+      return noStoreJson({ success: true, synced: false, accounts: [], pages: [], message: 'DB not connected' });
     }
 
     await initDbTables();
@@ -282,7 +282,7 @@ export async function DELETE(request: NextRequest) {
       return { accounts: nextAccounts, pages: nextPages, clearedAll: false };
     });
 
-    return NextResponse.json({
+    return noStoreJson({
       success: true,
       synced: true,
       accounts: updated.accounts,
@@ -293,6 +293,6 @@ export async function DELETE(request: NextRequest) {
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : 'Database delete error';
     console.error('[Accounts API DELETE] Error:', message);
-    return NextResponse.json({ success: false, error: message }, { status: 500 });
+    return noStoreJson({ success: false, error: message }, 500);
   }
 }

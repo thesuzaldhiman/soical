@@ -467,6 +467,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const settingsMutationAtRef = useRef(0);
   const lastSyncedSlicesRef = useRef<Record<string, string>>({});
   const cloudSyncChainRef = useRef<Promise<void>>(Promise.resolve());
+  const cloudLoadSucceededRef = useRef(false);
+  const lastServerPullAtRef = useRef(0);
+  const isPullingFromServerRef = useRef(false);
   const [allUsers, setAllUsers] = useState<User[]>(() => {
     if (typeof window !== 'undefined' && typeof localStorage !== 'undefined') {
       try {
@@ -531,6 +534,15 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     }
   };
 
+  const broadcastUserSync = useCallback((email: string) => {
+    if (!email || typeof window === 'undefined' || typeof BroadcastChannel === 'undefined') return;
+    try {
+      const ch = new BroadcastChannel('sap_user_sync_channel');
+      ch.postMessage({ email: email.toLowerCase().trim(), ts: Date.now() });
+      ch.close();
+    } catch {}
+  }, []);
+
   const enqueueCloudOp = <T,>(op: () => Promise<T>): Promise<T> => {
     const run = cloudSyncChainRef.current.then(op, op);
     cloudSyncChainRef.current = run.then(
@@ -545,12 +557,14 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     nextSettings: AppSettings
   ): Promise<{ success: boolean; error?: string; settings?: AppSettings }> => {
     if (!email || typeof window === 'undefined') return { success: true, settings: nextSettings };
+    const opAt = settingsMutationAtRef.current;
     return enqueueCloudOp(async () => {
       try {
         const res = await fetch('/api/settings', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           keepalive: true,
+          cache: 'no-store',
           body: JSON.stringify({ email: email.toLowerCase().trim(), settings: nextSettings }),
         });
         const data = await res.json().catch(() => ({}));
@@ -559,9 +573,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           console.error('[Settings Cloud Sync] Error:', errMsg);
           return { success: false, error: errMsg };
         }
-        if (data?.settings) {
+        if (data?.settings && settingsMutationAtRef.current === opAt) {
           lastSyncedSlicesRef.current.settings = JSON.stringify(data.settings);
         }
+        broadcastUserSync(email);
         return { success: true, settings: data?.settings || nextSettings };
       } catch (e: unknown) {
         const errMsg = e instanceof Error ? e.message : 'Network error saving settings';
@@ -577,12 +592,13 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     nextPages: SocialPage[]
   ): Promise<{ success: boolean; error?: string }> => {
     if (!email || typeof window === 'undefined') return { success: true };
+    const opAt = accountsMutationAtRef.current;
     return enqueueCloudOp(async () => {
       try {
         const res = await fetch('/api/accounts', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          keepalive: true,
+          cache: 'no-store',
           body: JSON.stringify({
             email: email.toLowerCase().trim(),
             accounts: nextAccounts,
@@ -595,8 +611,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           console.error('[Accounts Cloud Sync] Error:', errMsg);
           return { success: false, error: errMsg };
         }
-        lastSyncedSlicesRef.current.accounts = JSON.stringify(data?.accounts || nextAccounts);
-        lastSyncedSlicesRef.current.pages = JSON.stringify(data?.pages || nextPages);
+        if (accountsMutationAtRef.current === opAt) {
+          lastSyncedSlicesRef.current.accounts = JSON.stringify(data?.accounts || nextAccounts);
+          lastSyncedSlicesRef.current.pages = JSON.stringify(data?.pages || nextPages);
+        }
+        broadcastUserSync(email);
         return { success: true };
       } catch (e: unknown) {
         const errMsg = e instanceof Error ? e.message : 'Network error syncing accounts';
@@ -665,12 +684,255 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     []
   );
 
+  const applyAuthoritativeCloudData = (
+    cleanEmail: string,
+    db: any,
+    fetchStartedAt: number,
+    options?: { syncFollowers?: boolean; autoHealWp?: boolean }
+  ) => {
+    const userKey = getStorageKeyForEmail(cleanEmail);
+    let dbMetaApps: MetaAppConfig[] = Array.isArray(db.settings?.metaApps) ? db.settings.metaApps : [];
+    if (cleanEmail !== 'suzaldhiman@gmail.com') {
+      dbMetaApps = dbMetaApps.filter(
+        (a) =>
+          a.appId !== '933161523075809' &&
+          a.appId !== '853147413771186' &&
+          a.name !== 'rahul  App' &&
+          a.name !== 'suzal app'
+      );
+    }
+
+    const effectiveMetaApps = dbMetaApps;
+
+    let healedPages: SocialPage[] = [];
+    if (Array.isArray(db.pages)) {
+      const validAccountIds = new Set((db.accounts || []).map((a: any) => a.id));
+      healedPages = sanitizePages(db.pages).filter((p) => {
+        if (p.platform === 'facebook' && !p.metaAppId) {
+          if (p.accountId && !validAccountIds.has(p.accountId)) return false;
+        }
+        return true;
+      });
+
+      if (effectiveMetaApps.length > 0) {
+        healedPages = healedPages.map((p) => {
+          if (p.platform === 'facebook') {
+            const matched = effectiveMetaApps.find(
+              (m) =>
+                m.id === p.metaAppId ||
+                m.appId === p.metaAppId ||
+                (p.metaAppName && m.name === p.metaAppName)
+            );
+            if (matched) {
+              return { ...p, metaAppId: matched.id, metaAppName: matched.name };
+            }
+          }
+          return p;
+        });
+      }
+    }
+
+    let cleanedAccs: SocialAccount[] = [];
+    if (Array.isArray(db.accounts)) {
+      cleanedAccs = sanitizeAccounts(db.accounts).filter((a) => {
+        if (a.platform === 'facebook' && !a.metaAppId) {
+          return !db.accounts.some(
+            (other: any) =>
+              other.platform === 'facebook' && other.metaAppId && other.accountId === a.accountId
+          );
+        }
+        if (a.platform === 'wordpress') {
+          const hasWpPage = healedPages.some(
+            (p: any) => p.platform === 'wordpress' && (p.accountId === a.id || p.siteUrl === a.siteUrl)
+          );
+          if (!hasWpPage) return false;
+        }
+        return true;
+      });
+
+      if (!healedPages.some((p) => p.platform === 'wordpress')) {
+        cleanedAccs = cleanedAccs.filter((a) => a.platform !== 'wordpress');
+      }
+
+      if (effectiveMetaApps.length > 0) {
+        cleanedAccs = cleanedAccs.map((a) => {
+          if (a.platform === 'facebook') {
+            const matched = effectiveMetaApps.find(
+              (m) =>
+                m.id === a.metaAppId ||
+                m.appId === a.metaAppId ||
+                (a.metaAppName && m.name === a.metaAppName)
+            );
+            if (matched) {
+              const baseName = a.name.replace(/\s*\([^)]*\)$/, '');
+              return {
+                ...a,
+                metaAppId: matched.id,
+                metaAppName: matched.name,
+                name: `${baseName} (${matched.name})`,
+              };
+            }
+          }
+          return a;
+        });
+      }
+    }
+
+    const loadedCategories = Array.isArray(db.categories) ? db.categories : INITIAL_CATEGORIES;
+    const loadedPosts = Array.isArray(db.posts) ? db.posts : [];
+    const loadedSigTemplates = Array.isArray(db.sigTemplates)
+      ? (() => {
+          const filteredDbSig = db.sigTemplates.filter((t: any) => t.templateType !== 'reel');
+          return filteredDbSig.length > 0 ? filteredDbSig : INITIAL_SIG_TEMPLATES;
+        })()
+      : INITIAL_SIG_TEMPLATES;
+    const loadedReelTemplates =
+      Array.isArray(db.reelTemplates) && db.reelTemplates.length > 0
+        ? db.reelTemplates
+        : INITIAL_REEL_TEMPLATES;
+    const loadedPageAnalytics =
+      db.pageAnalytics && typeof db.pageAnalytics === 'object' && !Array.isArray(db.pageAnalytics)
+        ? db.pageAnalytics
+        : {};
+    const loadedPerformances = Array.isArray(db.postPerformances) ? db.postPerformances : [];
+    const loadedComments = Array.isArray(db.postComments) ? db.postComments : [];
+    const loadedAutomations = Array.isArray(db.automations) ? db.automations : [];
+
+    let finalSettingsObj: AppSettings = settingsRef.current;
+    if (db.settings && typeof db.settings === 'object' && settingsMutationAtRef.current <= fetchStartedAt) {
+      const builtSettings: AppSettings = {
+        ...INITIAL_SETTINGS,
+        ...db.settings,
+        metaApps: effectiveMetaApps,
+      };
+      if (cleanEmail !== 'suzaldhiman@gmail.com') {
+        if (
+          builtSettings.metaAppId === '933161523075809' ||
+          builtSettings.metaAppId === '853147413771186'
+        ) {
+          builtSettings.metaAppId = '';
+          builtSettings.metaAppSecret = '';
+        }
+      }
+      finalSettingsObj = builtSettings;
+    }
+
+    const loadedWorkspace = db.workspace || workspaceRef.current;
+    const effectiveAccounts =
+      accountsMutationAtRef.current > fetchStartedAt ? accountsRef.current : cleanedAccs;
+    const effectivePages =
+      accountsMutationAtRef.current > fetchStartedAt ? pagesRef.current : healedPages;
+    const effectiveSettings =
+      settingsMutationAtRef.current > fetchStartedAt ? settingsRef.current : finalSettingsObj;
+
+    // Update lastSyncedSlicesRef BEFORE state updates so useEffect never triggers redundant POSTs
+    const nextSlices: Record<string, string> = {
+      accounts: JSON.stringify(effectiveAccounts),
+      pages: JSON.stringify(effectivePages),
+      categories: JSON.stringify(loadedCategories),
+      posts: JSON.stringify(loadedPosts),
+      sigTemplates: JSON.stringify(loadedSigTemplates),
+      reelTemplates: JSON.stringify(loadedReelTemplates),
+      pageAnalytics: JSON.stringify(loadedPageAnalytics),
+      postPerformances: JSON.stringify(loadedPerformances),
+      postComments: JSON.stringify(loadedComments),
+      automations: JSON.stringify(loadedAutomations),
+      settings: JSON.stringify(effectiveSettings),
+      workspace: JSON.stringify(loadedWorkspace),
+    };
+    lastSyncedSlicesRef.current = nextSlices;
+
+    if (accountsMutationAtRef.current <= fetchStartedAt) {
+      if (JSON.stringify(pagesRef.current) !== nextSlices.pages) {
+        pagesRef.current = healedPages;
+        setPages(healedPages);
+      }
+      if (JSON.stringify(accountsRef.current) !== nextSlices.accounts) {
+        accountsRef.current = cleanedAccs;
+        setAccounts(cleanedAccs);
+      }
+      if (options?.syncFollowers && healedPages.length > 0) {
+        setTimeout(() => syncPageLiveFollowers(), 400);
+      }
+    }
+
+    if (db.settings && typeof db.settings === 'object' && settingsMutationAtRef.current <= fetchStartedAt) {
+      if (JSON.stringify(settingsRef.current) !== nextSlices.settings) {
+        settingsRef.current = finalSettingsObj;
+        setSettings(finalSettingsObj);
+      }
+    }
+
+    if (Array.isArray(db.categories)) setCategories(db.categories);
+    if (Array.isArray(db.posts)) setPosts(db.posts);
+    if (Array.isArray(db.sigTemplates)) setSigTemplates(loadedSigTemplates);
+    if (Array.isArray(db.reelTemplates) && db.reelTemplates.length > 0) {
+      setReelTemplates(db.reelTemplates);
+    }
+    setPageAnalytics(loadedPageAnalytics);
+    if (Array.isArray(db.postPerformances)) setPostPerformances(db.postPerformances);
+    if (Array.isArray(db.postComments)) setPostComments(db.postComments);
+    if (Array.isArray(db.automations)) setAutomations(db.automations);
+    if (Array.isArray(db.logs)) setLogs(db.logs);
+    if (db.workspace) {
+      workspaceRef.current = db.workspace;
+      setWorkspace(db.workspace);
+    }
+
+    const authoritativePayload = {
+      accounts: effectiveAccounts,
+      pages: effectivePages,
+      categories: loadedCategories,
+      posts: loadedPosts,
+      sigTemplates: loadedSigTemplates,
+      reelTemplates: loadedReelTemplates,
+      pageAnalytics: loadedPageAnalytics,
+      postPerformances: loadedPerformances,
+      postComments: loadedComments,
+      automations: loadedAutomations,
+      settings: effectiveSettings,
+      workspace: loadedWorkspace,
+      logs: Array.isArray(db.logs) ? db.logs : [],
+    };
+    if (typeof localStorage !== 'undefined') {
+      try {
+        localStorage.setItem(userKey, JSON.stringify(authoritativePayload));
+      } catch {}
+    }
+
+    if (options?.autoHealWp) {
+      const hadOrphanedWp =
+        accountsMutationAtRef.current <= fetchStartedAt &&
+        Array.isArray(db.accounts) &&
+        db.accounts.some((a: any) => a.platform === 'wordpress') &&
+        !healedPages.some((p) => p.platform === 'wordpress');
+      if (hadOrphanedWp) {
+        postAccountsApi(cleanEmail, cleanedAccs, healedPages);
+      }
+
+      const cloudWpSite = (effectivePages || []).find(
+        (p: any) => p.platform === 'wordpress' && p.siteUrl && (!p.wpCategories || p.wpCategories.length === 0)
+      );
+      if (cloudWpSite && cloudWpSite.siteUrl && typeof window !== 'undefined') {
+        fetch(`/api/wordpress/sync-categories?siteUrl=${encodeURIComponent(cloudWpSite.siteUrl)}`)
+          .then((r) => r.json())
+          .then((d) => {
+            if (d.success && Array.isArray(d.categories) && d.categories.length > 0) {
+              syncWordPressCategories(cloudWpSite.siteUrl!, d.categories);
+            }
+          })
+          .catch(() => {});
+      }
+    }
+  };
+
   // Helper to load user-isolated data
   const loadUserDataForEmail = (email: string, name?: string) => {
     if (!email) return;
     const cleanEmail = email.toLowerCase().trim();
     const userKey = getStorageKeyForEmail(cleanEmail);
     const fetchStartedAt = Date.now();
+    cloudLoadSucceededRef.current = false;
     setIsCloudLoaded(false);
     lastSyncedSlicesRef.current = {};
 
@@ -748,21 +1010,6 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
               });
             }
             setPages(sanitizedPgs);
-
-            // Auto-heal missing WordPress categories from local storage cache
-            const localWpSite = (sanitizedPgs || []).find(
-              (p: any) => p.platform === 'wordpress' && p.siteUrl && (!p.wpCategories || p.wpCategories.length === 0)
-            );
-            if (localWpSite && localWpSite.siteUrl && typeof window !== 'undefined') {
-              fetch(`/api/wordpress/sync-categories?siteUrl=${encodeURIComponent(localWpSite.siteUrl)}`)
-                .then((r) => r.json())
-                .then((d) => {
-                  if (d.success && Array.isArray(d.categories) && d.categories.length > 0) {
-                    syncWordPressCategories(localWpSite.siteUrl!, d.categories);
-                  }
-                })
-                .catch(() => {});
-            }
           }
           if (parsed.categories) setCategories(parsed.categories);
           if (parsed.posts) setPosts(parsed.posts);
@@ -844,225 +1091,21 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
     // 2. Fetch authoritative state from Hostinger MySQL Database
     if (typeof window !== 'undefined') {
-      fetch(`/api/user/sync?email=${encodeURIComponent(cleanEmail)}`)
+      fetch(`/api/user/sync?email=${encodeURIComponent(cleanEmail)}&_ts=${fetchStartedAt}`, {
+        cache: 'no-store',
+      })
         .then((res) => res.json())
         .then((res) => {
           if (res.success && res.data) {
-            const db = res.data;
-            let dbMetaApps: MetaAppConfig[] = Array.isArray(db.settings?.metaApps) ? db.settings.metaApps : [];
-            if (cleanEmail !== 'suzaldhiman@gmail.com') {
-              dbMetaApps = dbMetaApps.filter(
-                (a) =>
-                  a.appId !== '933161523075809' &&
-                  a.appId !== '853147413771186' &&
-                  a.name !== 'rahul  App' &&
-                  a.name !== 'suzal app'
-              );
-            }
-
-            // MySQL is authoritative: never resurrect deleted Meta Apps from stale localStorage!
-            const effectiveMetaApps = dbMetaApps;
-
-            let healedPages: SocialPage[] = [];
-            if (Array.isArray(db.pages)) {
-              const validAccountIds = new Set((db.accounts || []).map((a: any) => a.id));
-              healedPages = sanitizePages(db.pages).filter((p) => {
-                if (p.platform === 'facebook' && !p.metaAppId) {
-                  if (p.accountId && !validAccountIds.has(p.accountId)) return false;
-                }
-                return true;
-              });
-
-              if (effectiveMetaApps.length > 0) {
-                healedPages = healedPages.map((p) => {
-                  if (p.platform === 'facebook') {
-                    const matched = effectiveMetaApps.find((m) => m.id === p.metaAppId || m.appId === p.metaAppId || (p.metaAppName && m.name === p.metaAppName));
-                    if (matched) {
-                      return { ...p, metaAppId: matched.id, metaAppName: matched.name };
-                    }
-                  }
-                  return p;
-                });
-              }
-
-              if (accountsMutationAtRef.current <= fetchStartedAt) {
-                pagesRef.current = healedPages;
-                setPages(healedPages);
-                if (healedPages.length > 0) {
-                  setTimeout(() => syncPageLiveFollowers(), 400);
-                }
-              }
-            }
-
-            let cleanedAccs: SocialAccount[] = [];
-            if (Array.isArray(db.accounts)) {
-              cleanedAccs = sanitizeAccounts(db.accounts).filter((a) => {
-                if (a.platform === 'facebook' && !a.metaAppId) {
-                  return !db.accounts.some((other: any) => other.platform === 'facebook' && other.metaAppId && other.accountId === a.accountId);
-                }
-                if (a.platform === 'wordpress') {
-                  const hasWpPage = healedPages.some((p: any) => p.platform === 'wordpress' && (p.accountId === a.id || p.siteUrl === a.siteUrl));
-                  if (!hasWpPage) return false;
-                }
-                return true;
-              });
-
-              if (!healedPages.some((p) => p.platform === 'wordpress')) {
-                cleanedAccs = cleanedAccs.filter((a) => a.platform !== 'wordpress');
-              }
-
-              if (effectiveMetaApps.length > 0) {
-                cleanedAccs = cleanedAccs.map((a) => {
-                  if (a.platform === 'facebook') {
-                    const matched = effectiveMetaApps.find((m) => m.id === a.metaAppId || m.appId === a.metaAppId || (a.metaAppName && m.name === a.metaAppName));
-                    if (matched) {
-                      const baseName = a.name.replace(/\s*\([^)]*\)$/, '');
-                      return { ...a, metaAppId: matched.id, metaAppName: matched.name, name: `${baseName} (${matched.name})` };
-                    }
-                  }
-                  return a;
-                });
-              }
-
-              if (accountsMutationAtRef.current <= fetchStartedAt) {
-                accountsRef.current = cleanedAccs;
-                setAccounts(cleanedAccs);
-              }
-            }
-
-            const loadedCategories = Array.isArray(db.categories) ? db.categories : INITIAL_CATEGORIES;
-            if (Array.isArray(db.categories)) setCategories(db.categories);
-
-            const loadedPosts = Array.isArray(db.posts) ? db.posts : [];
-            if (Array.isArray(db.posts)) setPosts(db.posts);
-
-            const loadedSigTemplates = Array.isArray(db.sigTemplates)
-              ? (() => {
-                  const filteredDbSig = db.sigTemplates.filter((t: any) => t.templateType !== 'reel');
-                  return filteredDbSig.length > 0 ? filteredDbSig : INITIAL_SIG_TEMPLATES;
-                })()
-              : INITIAL_SIG_TEMPLATES;
-            if (Array.isArray(db.sigTemplates)) setSigTemplates(loadedSigTemplates);
-
-            const loadedReelTemplates =
-              Array.isArray(db.reelTemplates) && db.reelTemplates.length > 0
-                ? db.reelTemplates
-                : INITIAL_REEL_TEMPLATES;
-            if (Array.isArray(db.reelTemplates) && db.reelTemplates.length > 0) {
-              setReelTemplates(db.reelTemplates);
-            }
-
-            const loadedPageAnalytics =
-              db.pageAnalytics && typeof db.pageAnalytics === 'object' && !Array.isArray(db.pageAnalytics)
-                ? db.pageAnalytics
-                : {};
-            setPageAnalytics(loadedPageAnalytics);
-
-            const loadedPerformances = Array.isArray(db.postPerformances) ? db.postPerformances : [];
-            if (Array.isArray(db.postPerformances)) setPostPerformances(db.postPerformances);
-
-            const loadedComments = Array.isArray(db.postComments) ? db.postComments : [];
-            if (Array.isArray(db.postComments)) setPostComments(db.postComments);
-
-            // MySQL is authoritative for automations too: never resurrect deleted rules from stale localStorage
-            const loadedAutomations = Array.isArray(db.automations) ? db.automations : [];
-            if (Array.isArray(db.automations)) setAutomations(db.automations);
-
-            if (Array.isArray(db.logs)) setLogs(db.logs);
-
-            let finalSettingsObj: AppSettings = settingsRef.current;
-            if (db.settings && typeof db.settings === 'object') {
-              const builtSettings: AppSettings = {
-                ...INITIAL_SETTINGS,
-                ...db.settings,
-                metaApps: effectiveMetaApps,
-              };
-              if (cleanEmail !== 'suzaldhiman@gmail.com') {
-                if (
-                  builtSettings.metaAppId === '933161523075809' ||
-                  builtSettings.metaAppId === '853147413771186'
-                ) {
-                  builtSettings.metaAppId = '';
-                  builtSettings.metaAppSecret = '';
-                }
-              }
-              if (settingsMutationAtRef.current <= fetchStartedAt) {
-                finalSettingsObj = builtSettings;
-                settingsRef.current = builtSettings;
-                setSettings(builtSettings);
-              }
-            }
-
-            const loadedWorkspace = db.workspace || workspaceRef.current;
-            if (db.workspace) {
-              workspaceRef.current = db.workspace;
-              setWorkspace(db.workspace);
-            }
-
-            const effectiveAccounts = accountsMutationAtRef.current > fetchStartedAt ? accountsRef.current : cleanedAccs;
-            const effectivePages = accountsMutationAtRef.current > fetchStartedAt ? pagesRef.current : healedPages;
-            const effectiveSettings = settingsMutationAtRef.current > fetchStartedAt ? settingsRef.current : finalSettingsObj;
-
-            lastSyncedSlicesRef.current = {
-              accounts: JSON.stringify(effectiveAccounts),
-              pages: JSON.stringify(effectivePages),
-              categories: JSON.stringify(loadedCategories),
-              posts: JSON.stringify(loadedPosts),
-              sigTemplates: JSON.stringify(loadedSigTemplates),
-              reelTemplates: JSON.stringify(loadedReelTemplates),
-              pageAnalytics: JSON.stringify(loadedPageAnalytics),
-              postPerformances: JSON.stringify(loadedPerformances),
-              postComments: JSON.stringify(loadedComments),
-              automations: JSON.stringify(loadedAutomations),
-              settings: JSON.stringify(effectiveSettings),
-              workspace: JSON.stringify(loadedWorkspace),
-            };
-
-            const authoritativePayload = {
-              accounts: effectiveAccounts,
-              pages: effectivePages,
-              categories: loadedCategories,
-              posts: loadedPosts,
-              sigTemplates: loadedSigTemplates,
-              reelTemplates: loadedReelTemplates,
-              pageAnalytics: loadedPageAnalytics,
-              postPerformances: loadedPerformances,
-              postComments: loadedComments,
-              automations: loadedAutomations,
-              settings: effectiveSettings,
-              workspace: loadedWorkspace,
-              logs: Array.isArray(db.logs) ? db.logs : [],
-            };
-            if (typeof localStorage !== 'undefined') {
-              try {
-                localStorage.setItem(userKey, JSON.stringify(authoritativePayload));
-              } catch {}
-            }
-
-            const hadOrphanedWp =
-              accountsMutationAtRef.current <= fetchStartedAt &&
-              Array.isArray(db.accounts) &&
-              db.accounts.some((a: any) => a.platform === 'wordpress') &&
-              !healedPages.some((p) => p.platform === 'wordpress');
-            if (hadOrphanedWp) {
-              postAccountsApi(cleanEmail, cleanedAccs, healedPages);
-            }
-
-            // Auto-heal missing WordPress categories from cloud database sync
-            const cloudWpSite = (effectivePages || []).find(
-              (p: any) => p.platform === 'wordpress' && p.siteUrl && (!p.wpCategories || p.wpCategories.length === 0)
-            );
-            if (cloudWpSite && cloudWpSite.siteUrl && typeof window !== 'undefined') {
-              fetch(`/api/wordpress/sync-categories?siteUrl=${encodeURIComponent(cloudWpSite.siteUrl)}`)
-                .then((r) => r.json())
-                .then((d) => {
-                  if (d.success && Array.isArray(d.categories) && d.categories.length > 0) {
-                    syncWordPressCategories(cloudWpSite.siteUrl!, d.categories);
-                  }
-                })
-                .catch(() => {});
-            }
+            cloudLoadSucceededRef.current = true;
+            lastServerPullAtRef.current = Date.now();
+            applyAuthoritativeCloudData(cleanEmail, res.data, fetchStartedAt, {
+              syncFollowers: true,
+              autoHealWp: true,
+            });
           } else if (res.success && !res.data) {
+            cloudLoadSucceededRef.current = true;
+            lastServerPullAtRef.current = Date.now();
             // First time on MySQL: Seed DB with current local data
             if (typeof localStorage !== 'undefined') {
               const localStored = localStorage.getItem(userKey);
@@ -1076,7 +1119,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           setIsCloudLoaded(true);
         })
         .catch((err) => {
-          console.warn('[Cloud MySQL Sync] Fetch error (running with local cache):', err);
+          console.warn('[Cloud MySQL Sync] Fetch error (running with local cache; cloud overwrite blocked until re-synced):', err);
           setIsCloudLoaded(true);
         });
     }
@@ -1255,7 +1298,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       console.error('Failed to save state to localStorage:', e);
     }
 
-    // 2. Collect only slices modified since the last cloud sync
+    // 2. Never push local cache to cloud if the initial authoritative GET failed
+    if (!cloudLoadSucceededRef.current) return;
+
+    // 3. Collect only slices modified since the last cloud sync
     const changedPayload: Record<string, any> = {};
     const changedSerialized: Record<string, string> = {};
     for (const [key, val] of Object.entries(sliceMap)) {
@@ -1268,11 +1314,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
     if (Object.keys(changedPayload).length === 0) return;
 
-    // 3. Debounce sync to Hostinger MySQL Database (1.2s delay to batch rapid changes)
+    // 4. Debounce sync to Hostinger MySQL Database (1.2s delay to batch rapid changes)
     const timer = setTimeout(() => {
       syncToCloud(cleanEmail, changedPayload, user).then((ok) => {
         if (ok) {
           Object.assign(lastSyncedSlicesRef.current, changedSerialized);
+          broadcastUserSync(cleanEmail);
         }
       });
     }, 1200);
@@ -1305,6 +1352,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     accountsMutationAtRef.current = Date.now();
     accountsRef.current = nextAccounts;
     pagesRef.current = nextPages;
+    // Mark current slices synchronously so the 1.2s debounced useEffect doesn't duplicate dedicated API calls
+    lastSyncedSlicesRef.current.accounts = JSON.stringify(nextAccounts);
+    lastSyncedSlicesRef.current.pages = JSON.stringify(nextPages);
     setAccounts(nextAccounts);
     setPages(nextPages);
 
@@ -1525,29 +1575,32 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     });
 
     commitAccountsAndPages(nextAccounts, nextPages, false);
+    const opAt = accountsMutationAtRef.current;
 
     const cleanEmail = resolveActiveEmail();
     if (!cleanEmail || typeof window === 'undefined') return { success: true };
 
-    return enqueueCloudOp(async () => {
-      try {
-        const res = await fetch('/api/accounts', {
-          method: 'DELETE',
-          headers: { 'Content-Type': 'application/json' },
-          keepalive: true,
-          body: JSON.stringify({ email: cleanEmail, accountId: id }),
-        });
-        const data = await res.json().catch(() => ({}));
-        if (!res.ok || data?.success === false) {
-          return { success: false, error: data?.error || `Failed deleting account (HTTP ${res.status})` };
-        }
+    try {
+      const res = await fetch('/api/accounts', {
+        method: 'DELETE',
+        headers: { 'Content-Type': 'application/json' },
+        keepalive: true,
+        cache: 'no-store',
+        body: JSON.stringify({ email: cleanEmail, accountId: id }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || data?.success === false) {
+        return { success: false, error: data?.error || `Failed deleting account (HTTP ${res.status})` };
+      }
+      if (accountsMutationAtRef.current === opAt) {
         lastSyncedSlicesRef.current.accounts = JSON.stringify(data?.accounts || nextAccounts);
         lastSyncedSlicesRef.current.pages = JSON.stringify(data?.pages || nextPages);
-        return { success: true };
-      } catch (err: unknown) {
-        return { success: false, error: err instanceof Error ? err.message : 'Network error deleting account' };
       }
-    });
+      broadcastUserSync(cleanEmail);
+      return { success: true };
+    } catch (err: unknown) {
+      return { success: false, error: err instanceof Error ? err.message : 'Network error deleting account' };
+    }
   };
 
   const togglePageActive = (id: string) => {
@@ -1588,6 +1641,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     });
 
     commitAccountsAndPages(nextAccounts, nextPages, false);
+    const opAt = accountsMutationAtRef.current;
 
     // Send instant alert email if configured in settings
     try {
@@ -1612,25 +1666,27 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     const cleanEmail = resolveActiveEmail();
     if (!cleanEmail || typeof window === 'undefined') return { success: true };
 
-    return enqueueCloudOp(async () => {
-      try {
-        const res = await fetch('/api/accounts', {
-          method: 'DELETE',
-          headers: { 'Content-Type': 'application/json' },
-          keepalive: true,
-          body: JSON.stringify({ email: cleanEmail, pageId: id }),
-        });
-        const data = await res.json().catch(() => ({}));
-        if (!res.ok || data?.success === false) {
-          return { success: false, error: data?.error || `Failed disconnecting page (HTTP ${res.status})` };
-        }
+    try {
+      const res = await fetch('/api/accounts', {
+        method: 'DELETE',
+        headers: { 'Content-Type': 'application/json' },
+        keepalive: true,
+        cache: 'no-store',
+        body: JSON.stringify({ email: cleanEmail, pageId: id }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || data?.success === false) {
+        return { success: false, error: data?.error || `Failed disconnecting page (HTTP ${res.status})` };
+      }
+      if (accountsMutationAtRef.current === opAt) {
         lastSyncedSlicesRef.current.accounts = JSON.stringify(data?.accounts || nextAccounts);
         lastSyncedSlicesRef.current.pages = JSON.stringify(data?.pages || nextPages);
-        return { success: true };
-      } catch (err: unknown) {
-        return { success: false, error: err instanceof Error ? err.message : 'Network error disconnecting page' };
       }
-    });
+      broadcastUserSync(cleanEmail);
+      return { success: true };
+    } catch (err: unknown) {
+      return { success: false, error: err instanceof Error ? err.message : 'Network error disconnecting page' };
+    }
   };
 
   const disconnectPlatform = async (platform: Platform): Promise<{ success: boolean; error?: string }> => {
@@ -1650,29 +1706,32 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     );
 
     commitAccountsAndPages(nextAccounts, nextPages, false);
+    const opAt = accountsMutationAtRef.current;
 
     const cleanEmail = resolveActiveEmail();
     if (!cleanEmail || typeof window === 'undefined') return { success: true };
 
-    return enqueueCloudOp(async () => {
-      try {
-        const res = await fetch('/api/accounts', {
-          method: 'DELETE',
-          headers: { 'Content-Type': 'application/json' },
-          keepalive: true,
-          body: JSON.stringify({ email: cleanEmail, platform: platLower }),
-        });
-        const data = await res.json().catch(() => ({}));
-        if (!res.ok || data?.success === false) {
-          return { success: false, error: data?.error || `Failed disconnecting ${platform} (HTTP ${res.status})` };
-        }
+    try {
+      const res = await fetch('/api/accounts', {
+        method: 'DELETE',
+        headers: { 'Content-Type': 'application/json' },
+        keepalive: true,
+        cache: 'no-store',
+        body: JSON.stringify({ email: cleanEmail, platform: platLower }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || data?.success === false) {
+        return { success: false, error: data?.error || `Failed disconnecting ${platform} (HTTP ${res.status})` };
+      }
+      if (accountsMutationAtRef.current === opAt) {
         lastSyncedSlicesRef.current.accounts = JSON.stringify(data?.accounts || nextAccounts);
         lastSyncedSlicesRef.current.pages = JSON.stringify(data?.pages || nextPages);
-        return { success: true };
-      } catch (err: unknown) {
-        return { success: false, error: err instanceof Error ? err.message : 'Network error disconnecting platform' };
       }
-    });
+      broadcastUserSync(cleanEmail);
+      return { success: true };
+    } catch (err: unknown) {
+      return { success: false, error: err instanceof Error ? err.message : 'Network error disconnecting platform' };
+    }
   };
 
   const updateUser = (userData: Partial<User>) => {
@@ -2517,7 +2576,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
                 (typeof localStorage !== 'undefined' ? localStorage.getItem('sap_current_user_email') : '') ||
                 'suzaldhiman@gmail.com'
               ).toLowerCase().trim();
-              const syncRes = await fetch(`/api/user/sync?email=${encodeURIComponent(cleanUserEmail)}`).then((r) => r.json()).catch(() => null);
+              const syncRes = await fetch(
+                `/api/user/sync?email=${encodeURIComponent(cleanUserEmail)}&_ts=${Date.now()}`,
+                { cache: 'no-store' }
+              ).then((r) => r.json()).catch(() => null);
               if (syncRes?.success && syncRes.data?.posts) {
                 setPosts(syncRes.data.posts);
                 if (Array.isArray(syncRes.data.logs)) setLogs(syncRes.data.logs);
@@ -2574,34 +2636,72 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     return { checked: postsRef.current.length, dispatched: dispatchedCount };
   }, [isHydrated, user?.email]);
 
-  // Keep in-memory posts & logs fresh by syncing with Hostinger MySQL every 30s
+  // Keep cross-browser & cross-tab authoritative state fresh from Hostinger MySQL (on 15s poll, focus, tab visibility, & BroadcastChannel)
   useEffect(() => {
-    if (!isHydrated) return;
-    const cleanUserEmail = (
-      user?.email ||
-      (typeof localStorage !== 'undefined' ? localStorage.getItem('sap_current_user_email') : '') ||
-      'suzaldhiman@gmail.com'
-    ).toLowerCase().trim();
-    if (!cleanUserEmail) return;
+    if (!isHydrated || !isAuthenticated) return;
+    const cleanUserEmail = resolveActiveEmail();
+    if (!cleanUserEmail || typeof window === 'undefined') return;
+
+    const pullLatestFromServer = async (force: boolean = false) => {
+      if (isPullingFromServerRef.current) return;
+      const now = Date.now();
+      if (!force && now - lastServerPullAtRef.current < 1500) return;
+      isPullingFromServerRef.current = true;
+      lastServerPullAtRef.current = now;
+      const fetchStartedAt = now;
+      try {
+        const res = await fetch(
+          `/api/user/sync?email=${encodeURIComponent(cleanUserEmail)}&_ts=${fetchStartedAt}`,
+          { cache: 'no-store' }
+        ).then((r) => r.json());
+        if (res?.success && res.data) {
+          cloudLoadSucceededRef.current = true;
+          applyAuthoritativeCloudData(cleanUserEmail, res.data, fetchStartedAt, {
+            syncFollowers: false,
+          });
+        }
+      } catch {
+      } finally {
+        isPullingFromServerRef.current = false;
+      }
+    };
 
     const syncInterval = setInterval(() => {
-      fetch(`/api/user/sync?email=${encodeURIComponent(cleanUserEmail)}`)
-        .then((res) => res.json())
-        .then((res) => {
-          if (res.success && res.data) {
-            if (Array.isArray(res.data.posts)) {
-              setPosts(res.data.posts);
-            }
-            if (Array.isArray(res.data.logs)) {
-              setLogs(res.data.logs);
-            }
-          }
-        })
-        .catch(() => {});
-    }, 30000);
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      pullLatestFromServer(false);
+    }, 15000);
 
-    return () => clearInterval(syncInterval);
-  }, [isHydrated, user?.email]);
+    const handleFocusOrVisible = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      pullLatestFromServer(false);
+    };
+
+    window.addEventListener('focus', handleFocusOrVisible);
+    document.addEventListener('visibilitychange', handleFocusOrVisible);
+
+    let bc: BroadcastChannel | null = null;
+    if (typeof BroadcastChannel !== 'undefined') {
+      try {
+        bc = new BroadcastChannel('sap_user_sync_channel');
+        bc.onmessage = (ev) => {
+          if (ev?.data?.email === cleanUserEmail) {
+            pullLatestFromServer(true);
+          }
+        };
+      } catch {}
+    }
+
+    return () => {
+      clearInterval(syncInterval);
+      window.removeEventListener('focus', handleFocusOrVisible);
+      document.removeEventListener('visibilitychange', handleFocusOrVisible);
+      if (bc) {
+        try {
+          bc.close();
+        } catch {}
+      }
+    };
+  }, [isHydrated, isAuthenticated, user?.email]);
 
   // Live in-browser background queue processor (pulse check every 8s + instant catch-up on load/focus)
   useEffect(() => {
@@ -2895,8 +2995,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     newSettings: Partial<AppSettings>
   ): Promise<{ success: boolean; error?: string }> => {
     const updated: AppSettings = { ...settingsRef.current, ...newSettings };
-    settingsMutationAtRef.current = Date.now();
+    const opAt = Date.now();
+    settingsMutationAtRef.current = opAt;
     settingsRef.current = updated;
+    lastSyncedSlicesRef.current.settings = JSON.stringify(updated);
     setSettings(updated);
 
     let nextPages = pagesRef.current;
@@ -2993,8 +3095,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         : settingsRef.current?.metaAppSecret || '',
     };
 
-    settingsMutationAtRef.current = Date.now();
+    const opAt = Date.now();
+    settingsMutationAtRef.current = opAt;
     settingsRef.current = updatedSettings;
+    lastSyncedSlicesRef.current.settings = JSON.stringify(updatedSettings);
     setSettings(updatedSettings);
 
     const cleanEmail = resolveActiveEmail();
@@ -3004,39 +3108,39 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
     updateLocalUserCache(cleanEmail, { settings: updatedSettings });
 
-    return enqueueCloudOp(async () => {
-      try {
-        const res = await fetch('/api/settings', {
-          method: 'DELETE',
-          headers: { 'Content-Type': 'application/json' },
-          keepalive: true,
-          body: JSON.stringify({ email: cleanEmail, metaAppId: id }),
-        });
-        const data = await res.json().catch(() => ({}));
-        if (!res.ok || data?.success === false) {
-          const errMsg = data?.error || `Failed deleting Meta App from server (HTTP ${res.status})`;
-          console.error('[deleteMetaApp] Server error:', errMsg);
-          return { success: false, error: errMsg, metaApps: nextApps };
-        }
-        if (data?.settings && typeof data.settings === 'object') {
-          const serverSettings = { ...INITIAL_SETTINGS, ...data.settings };
-          settingsRef.current = serverSettings;
-          setSettings(serverSettings);
-          lastSyncedSlicesRef.current.settings = JSON.stringify(serverSettings);
-          updateLocalUserCache(cleanEmail, { settings: serverSettings });
-          return {
-            success: true,
-            metaApps: Array.isArray(serverSettings.metaApps) ? serverSettings.metaApps : nextApps,
-          };
-        }
-        lastSyncedSlicesRef.current.settings = JSON.stringify(updatedSettings);
-        return { success: true, metaApps: nextApps };
-      } catch (err: unknown) {
-        const errMsg = err instanceof Error ? err.message : 'Network error deleting Meta App';
-        console.error('[deleteMetaApp] Network error:', errMsg);
+    try {
+      const res = await fetch('/api/settings', {
+        method: 'DELETE',
+        headers: { 'Content-Type': 'application/json' },
+        keepalive: true,
+        cache: 'no-store',
+        body: JSON.stringify({ email: cleanEmail, metaAppId: id }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || data?.success === false) {
+        const errMsg = data?.error || `Failed deleting Meta App from server (HTTP ${res.status})`;
+        console.error('[deleteMetaApp] Server error:', errMsg);
         return { success: false, error: errMsg, metaApps: nextApps };
       }
-    });
+      if (data?.settings && typeof data.settings === 'object' && settingsMutationAtRef.current === opAt) {
+        const serverSettings = { ...INITIAL_SETTINGS, ...data.settings };
+        settingsRef.current = serverSettings;
+        lastSyncedSlicesRef.current.settings = JSON.stringify(serverSettings);
+        setSettings(serverSettings);
+        updateLocalUserCache(cleanEmail, { settings: serverSettings });
+        broadcastUserSync(cleanEmail);
+        return {
+          success: true,
+          metaApps: Array.isArray(serverSettings.metaApps) ? serverSettings.metaApps : nextApps,
+        };
+      }
+      broadcastUserSync(cleanEmail);
+      return { success: true, metaApps: nextApps };
+    } catch (err: unknown) {
+      const errMsg = err instanceof Error ? err.message : 'Network error deleting Meta App';
+      console.error('[deleteMetaApp] Network error:', errMsg);
+      return { success: false, error: errMsg, metaApps: nextApps };
+    }
   };
 
   const createAutomation = (feed: Omit<AutomationFeed, 'id' | 'itemsProcessed'>) => {
@@ -3963,23 +4067,23 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
     if (!cleanEmail || typeof window === 'undefined') return { success: true };
 
-    return enqueueCloudOp(async () => {
-      try {
-        const res = await fetch('/api/accounts', {
-          method: 'DELETE',
-          headers: { 'Content-Type': 'application/json' },
-          keepalive: true,
-          body: JSON.stringify({ email: cleanEmail, clearAll: true }),
-        });
-        const data = await res.json().catch(() => ({}));
-        if (!res.ok || data?.success === false) {
-          return { success: false, error: data?.error || `Reset failed on server (HTTP ${res.status})` };
-        }
-        return { success: true };
-      } catch (err: unknown) {
-        return { success: false, error: err instanceof Error ? err.message : 'Network error resetting workspace' };
+    try {
+      const res = await fetch('/api/accounts', {
+        method: 'DELETE',
+        headers: { 'Content-Type': 'application/json' },
+        keepalive: true,
+        cache: 'no-store',
+        body: JSON.stringify({ email: cleanEmail, clearAll: true }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || data?.success === false) {
+        return { success: false, error: data?.error || `Reset failed on server (HTTP ${res.status})` };
       }
-    });
+      broadcastUserSync(cleanEmail);
+      return { success: true };
+    } catch (err: unknown) {
+      return { success: false, error: err instanceof Error ? err.message : 'Network error resetting workspace' };
+    }
   };
 
   const loadDemoData = () => {
@@ -4029,20 +4133,19 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         const resultMap = new Map<string, { followersCount: number; fanCount: number; live?: boolean }>();
         data.results.forEach((r: { id: string; followersCount: number; fanCount: number; live?: boolean }) => resultMap.set(r.id, r));
 
-        setPages((prev) =>
-          prev.map((pg) => {
+        setPages((prev) => {
+          let changed = false;
+          const next = prev.map((pg) => {
             if (pageId && pg.id !== pageId) return pg;
             const resData = resultMap.get(pg.id);
-            if (!resData) {
-              return {
-                ...pg,
-                lastFollowerSyncAt: now,
-              };
-            }
+            if (!resData) return pg;
             const oldCount = pg.followersCount ?? pg.fanCount ?? 0;
             const newCount = resData.followersCount;
             const delta = resData.live ? newCount - oldCount : (pg.followersDeltaToday ?? 0);
-
+            if (newCount === pg.followersCount && resData.fanCount === pg.fanCount && delta === pg.followersDeltaToday) {
+              return pg;
+            }
+            changed = true;
             return {
               ...pg,
               followersCount: newCount,
@@ -4050,24 +4153,18 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
               followersDeltaToday: delta,
               lastFollowerSyncAt: now,
             };
-          })
-        );
+          });
+          if (!changed) return prev;
+          pagesRef.current = next;
+          // Do not trigger a full pages overwrite back to cloud just for follower timestamp refresh
+          lastSyncedSlicesRef.current.pages = JSON.stringify(next);
+          return next;
+        });
         return;
       }
     } catch (e) {
       console.warn('Live follower sync API error:', e);
     }
-
-    // Fallback: keep exact counts, just update timestamp without random fake increment
-    setPages((prev) =>
-      prev.map((pg) => {
-        if (pageId && pg.id !== pageId) return pg;
-        return {
-          ...pg,
-          lastFollowerSyncAt: now,
-        };
-      })
-    );
   };
 
   const syncPostInsights = useCallback(

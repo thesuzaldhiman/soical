@@ -1,6 +1,23 @@
-import { NextRequest } from 'next/server';
+import { NextRequest, NextResponse } from 'next/server';
 
 const emailLocks = new Map<string, Promise<unknown>>();
+
+export const NO_STORE_HEADERS: Record<string, string> = {
+  'Cache-Control': 'no-store, no-cache, must-revalidate, proxy-revalidate',
+  Pragma: 'no-cache',
+  Expires: '0',
+  'Surrogate-Control': 'no-store',
+};
+
+/**
+ * Returns a JSON response with strict no-store headers so browsers/proxies never serve stale user state.
+ */
+export function noStoreJson(body: unknown, status: number = 200) {
+  return NextResponse.json(body, {
+    status,
+    headers: NO_STORE_HEADERS,
+  });
+}
 
 /**
  * Safely parses JSON values and unwraps accidentally double/multi-stringified JSON blobs.

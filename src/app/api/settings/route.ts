@@ -1,6 +1,7 @@
-import { NextRequest, NextResponse } from 'next/server';
+import { NextRequest } from 'next/server';
 import { getDbPool, initDbTables } from '@/lib/db/mysql';
 import {
+  noStoreJson,
   parseJsonSafe,
   resolveRequestEmail,
   stripLeakedOwnerMetaApps,
@@ -43,12 +44,12 @@ function mergeKnowledgeBase(dbKb: any, clientKb: any) {
 export async function GET(request: NextRequest) {
   const email = resolveRequestEmail(request);
   if (!email) {
-    return NextResponse.json({ success: false, error: 'Valid email parameter required' }, { status: 400 });
+    return noStoreJson({ success: false, error: 'Valid email parameter required' }, 400);
   }
 
   const pool = getDbPool();
   if (!pool) {
-    return NextResponse.json({ success: true, settings: null, source: 'no_db_configured' });
+    return noStoreJson({ success: true, settings: null, source: 'no_db_configured' });
   }
 
   try {
@@ -59,13 +60,13 @@ export async function GET(request: NextRequest) {
     );
 
     if (!rows || rows.length === 0) {
-      return NextResponse.json({ success: true, settings: {}, source: 'mysql_empty' });
+      return noStoreJson({ success: true, settings: {}, source: 'mysql_empty' });
     }
 
     const parsed = parseJsonSafe<Record<string, any>>(rows[0].settings, {});
     const cleanSettings = stripLeakedOwnerMetaApps(email, parsed);
 
-    return NextResponse.json({
+    return noStoreJson({
       success: true,
       settings: cleanSettings,
       updatedAt: rows[0].updated_at,
@@ -74,7 +75,7 @@ export async function GET(request: NextRequest) {
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : 'Database query error';
     console.error('[Settings API GET] Error:', message);
-    return NextResponse.json({ success: false, error: message }, { status: 500 });
+    return noStoreJson({ success: false, error: message }, 500);
   }
 }
 
@@ -83,7 +84,7 @@ async function upsertSettingsHandler(request: NextRequest) {
     const body = await request.json();
     const email = resolveRequestEmail(request, body.email);
     if (!email) {
-      return NextResponse.json({ success: false, error: 'Valid email required' }, { status: 400 });
+      return noStoreJson({ success: false, error: 'Valid email required' }, 400);
     }
 
     const incomingSettings =
@@ -91,7 +92,7 @@ async function upsertSettingsHandler(request: NextRequest) {
 
     const pool = getDbPool();
     if (!pool) {
-      return NextResponse.json({
+      return noStoreJson({
         success: true,
         synced: false,
         settings: stripLeakedOwnerMetaApps(email, incomingSettings),
@@ -151,7 +152,7 @@ async function upsertSettingsHandler(request: NextRequest) {
       return nextSettings;
     });
 
-    return NextResponse.json({
+    return noStoreJson({
       success: true,
       synced: true,
       settings: saved,
@@ -160,7 +161,7 @@ async function upsertSettingsHandler(request: NextRequest) {
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : 'Database save error';
     console.error('[Settings API POST/PATCH] Error:', message);
-    return NextResponse.json({ success: false, error: message }, { status: 500 });
+    return noStoreJson({ success: false, error: message }, 500);
   }
 }
 
@@ -192,7 +193,7 @@ export async function DELETE(request: NextRequest) {
     const searchParams = request.nextUrl.searchParams;
     const email = resolveRequestEmail(request, body.email);
     if (!email) {
-      return NextResponse.json({ success: false, error: 'Valid email required' }, { status: 400 });
+      return noStoreJson({ success: false, error: 'Valid email required' }, 400);
     }
 
     const targetId = String(
@@ -201,12 +202,12 @@ export async function DELETE(request: NextRequest) {
     const clearAllMetaApps = Boolean(body.clearAllMetaApps || searchParams.get('clearAllMetaApps') === 'true');
 
     if (!targetId && !clearAllMetaApps) {
-      return NextResponse.json({ success: false, error: 'metaAppId or id required' }, { status: 400 });
+      return noStoreJson({ success: false, error: 'metaAppId or id required' }, 400);
     }
 
     const pool = getDbPool();
     if (!pool) {
-      return NextResponse.json({ success: true, synced: false, settings: null, message: 'DB not connected' });
+      return noStoreJson({ success: true, synced: false, settings: null, message: 'DB not connected' });
     }
 
     await initDbTables();
@@ -269,7 +270,7 @@ export async function DELETE(request: NextRequest) {
       return { settings: nextSettings, metaApps: nextApps };
     });
 
-    return NextResponse.json({
+    return noStoreJson({
       success: true,
       synced: true,
       settings: updated.settings,
@@ -279,6 +280,6 @@ export async function DELETE(request: NextRequest) {
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : 'Database delete error';
     console.error('[Settings API DELETE] Error:', message);
-    return NextResponse.json({ success: false, error: message }, { status: 500 });
+    return noStoreJson({ success: false, error: message }, 500);
   }
 }

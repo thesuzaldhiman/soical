@@ -1,7 +1,8 @@
-import { NextRequest, NextResponse } from 'next/server';
+import { NextRequest } from 'next/server';
 import { getDbPool, initDbTables } from '@/lib/db/mysql';
 import { sanitizePostMedia, sanitizeDeepMedia } from '@/lib/utils/media-storage';
 import {
+  noStoreJson,
   parseJsonSafe,
   resolveRequestEmail,
   stripLeakedOwnerMetaApps,
@@ -11,14 +12,14 @@ import {
 export async function GET(request: NextRequest) {
   const email = resolveRequestEmail(request);
   if (!email) {
-    return NextResponse.json({ success: false, error: 'Valid email parameter required' }, { status: 400 });
+    return noStoreJson({ success: false, error: 'Valid email parameter required' }, 400);
   }
 
   const pool = getDbPool();
 
   if (!pool) {
     // If DB is not configured, gracefully let client use local cache
-    return NextResponse.json({ success: true, data: null, source: 'no_db_configured' });
+    return noStoreJson({ success: true, data: null, source: 'no_db_configured' });
   }
 
   try {
@@ -29,7 +30,7 @@ export async function GET(request: NextRequest) {
     );
 
     if (!rows || rows.length === 0) {
-      return NextResponse.json({ success: true, data: null, source: 'mysql_empty' });
+      return noStoreJson({ success: true, data: null, source: 'mysql_empty' });
     }
 
     const row = rows[0];
@@ -98,11 +99,11 @@ export async function GET(request: NextRequest) {
       updatedAt: row.updated_at,
     };
 
-    return NextResponse.json({ success: true, data, source: 'mysql' });
+    return noStoreJson({ success: true, data, source: 'mysql' });
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : 'Database query error';
     console.error('[MySQL Sync GET] Error fetching user data:', message);
-    return NextResponse.json({ success: false, error: message }, { status: 500 });
+    return noStoreJson({ success: false, error: message }, 500);
   }
 }
 
@@ -113,13 +114,13 @@ export async function POST(request: NextRequest) {
 
     const email = resolveRequestEmail(request, rawEmail);
     if (!email) {
-      return NextResponse.json({ success: false, error: 'Valid email required' }, { status: 400 });
+      return noStoreJson({ success: false, error: 'Valid email required' }, 400);
     }
 
     const pool = getDbPool();
 
     if (!pool) {
-      return NextResponse.json({ success: true, synced: false, message: 'DB not connected' });
+      return noStoreJson({ success: true, synced: false, message: 'DB not connected' });
     }
 
     await initDbTables();
@@ -405,7 +406,7 @@ export async function POST(request: NextRequest) {
         };
       });
 
-      return NextResponse.json({
+      return noStoreJson({
         success: true,
         synced: true,
         ...result,
@@ -413,10 +414,10 @@ export async function POST(request: NextRequest) {
       });
     }
 
-    return NextResponse.json({ success: true, synced: true, timestamp: new Date().toISOString() });
+    return noStoreJson({ success: true, synced: true, timestamp: new Date().toISOString() });
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : 'Database save error';
     console.error('[MySQL Sync POST] Error saving user data:', message);
-    return NextResponse.json({ success: false, error: message }, { status: 500 });
+    return noStoreJson({ success: false, error: message }, 500);
   }
 }
