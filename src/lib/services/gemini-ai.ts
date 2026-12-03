@@ -10,13 +10,21 @@ import {
   PostPerformanceMetric,
 } from '@/types';
 
-export const DEFAULT_GEMINI_MODEL = 'gemini-2.5-flash';
+export const DEFAULT_GEMINI_MODEL = 'gemini-3.8-flash';
 
 export const SUPPORTED_GEMINI_MODELS = [
-  { id: 'gemini-2.5-flash', label: 'Gemini 2.5 Flash (Fast & Cost-Effective)' },
-  { id: 'gemini-2.5-pro', label: 'Gemini 2.5 Pro (Deep Reasoning & Copy)' },
-  { id: 'gemini-2.0-flash', label: 'Gemini 2.0 Flash (Legacy Fast)' },
+  { id: 'gemini-3.8-flash', label: 'Gemini 3.8 Flash (Recommended — Free Tier & Fast)' },
+  { id: 'gemini-3.8-pro', label: 'Gemini 3.8 Pro (Deep Reasoning & Copy)' },
+  { id: 'gemini-2.5-flash', label: 'Gemini 2.5 Flash (Legacy)' },
 ] as const;
+
+const DEPRECATED_MODELS = new Set(['gemini-2.5-pro', 'gemini-2.0-flash', 'gemini-1.5-pro', 'gemini-1.5-flash']);
+
+export function normalizeGeminiModel(rawModel?: string | null): string {
+  const m = (rawModel || '').trim().replace(/^models\//, '');
+  if (!m || DEPRECATED_MODELS.has(m)) return DEFAULT_GEMINI_MODEL;
+  return m;
+}
 
 export function getDefaultKnowledgeBase(): AIKnowledgeBase {
   return {
@@ -128,7 +136,7 @@ export async function resolveUserAiConfig(
   }
 
   const apiKey = (overrideApiKey || settings.geminiApiKey || '').trim();
-  const model = (overrideModel || settings.geminiModel || DEFAULT_GEMINI_MODEL).trim() || DEFAULT_GEMINI_MODEL;
+  const model = normalizeGeminiModel(overrideModel || settings.geminiModel);
   const knowledgeBase = mergeKnowledgeBase(settings.aiKnowledgeBase);
 
   return { email, apiKey, model, settings, knowledgeBase };
@@ -179,7 +187,7 @@ export async function callGemini<T = string>(opts: GeminiCallOptions): Promise<T
     throw new Error('Google Gemini API Key is not configured for this user.');
   }
 
-  const model = (opts.model || DEFAULT_GEMINI_MODEL).trim();
+  const model = normalizeGeminiModel(opts.model);
   const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
     model
   )}:generateContent?key=${encodeURIComponent(apiKey)}`;
@@ -219,6 +227,12 @@ export async function callGemini<T = string>(opts: GeminiCallOptions): Promise<T
     if (!res.ok || data?.error) {
       const errMessage =
         data?.error?.message || `Gemini API request failed with status ${res.status}`;
+      if (
+        model !== DEFAULT_GEMINI_MODEL &&
+        /no longer available|not found|not supported|deprecated/i.test(errMessage)
+      ) {
+        return callGemini<T>({ ...opts, model: DEFAULT_GEMINI_MODEL });
+      }
       throw new Error(errMessage);
     }
 

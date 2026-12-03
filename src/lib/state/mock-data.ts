@@ -1078,7 +1078,7 @@ export const INITIAL_SETTINGS: AppSettings = {
   telegramBotToken: '',
   openaiApiKey: '',
   geminiApiKey: '',
-  geminiModel: 'gemini-2.5-flash',
+  geminiModel: 'gemini-3.8-flash',
   aiAutoHighlightEnabled: true,
   aiMultiPageRewriteEnabled: true,
   aiKnowledgeBase: {

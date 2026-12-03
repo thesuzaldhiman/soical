@@ -203,7 +203,11 @@ function SettingsContent() {
   const defaultKb: AIKnowledgeBase = INITIAL_SETTINGS.aiKnowledgeBase!;
   const [geminiApiKey, setGeminiApiKey] = useState(settings?.geminiApiKey || '');
   const [showGeminiKey, setShowGeminiKey] = useState(false);
-  const [geminiModel, setGeminiModel] = useState(settings?.geminiModel || 'gemini-2.5-flash');
+  const [geminiModel, setGeminiModel] = useState(
+    !settings?.geminiModel || settings.geminiModel === 'gemini-2.5-pro' || settings.geminiModel === 'gemini-2.0-flash'
+      ? 'gemini-3.8-flash'
+      : settings.geminiModel
+  );
   const [aiAutoHighlightEnabled, setAiAutoHighlightEnabled] = useState(
     settings?.aiAutoHighlightEnabled ?? true
   );
@@ -277,7 +281,13 @@ function SettingsContent() {
       }
       if (settings.cronSecretKey !== undefined) setCronSecret(settings.cronSecretKey);
       if (settings.geminiApiKey !== undefined) setGeminiApiKey(settings.geminiApiKey);
-      if (settings.geminiModel !== undefined) setGeminiModel(settings.geminiModel || 'gemini-2.5-flash');
+      if (settings.geminiModel !== undefined) {
+        setGeminiModel(
+          !settings.geminiModel || settings.geminiModel === 'gemini-2.5-pro' || settings.geminiModel === 'gemini-2.0-flash'
+            ? 'gemini-3.8-flash'
+            : settings.geminiModel
+        );
+      }
       if (settings.aiAutoHighlightEnabled !== undefined) setAiAutoHighlightEnabled(settings.aiAutoHighlightEnabled);
       if (settings.aiMultiPageRewriteEnabled !== undefined) setAiMultiPageRewriteEnabled(settings.aiMultiPageRewriteEnabled);
       if (settings.aiKnowledgeBase) {
@@ -815,7 +825,7 @@ function SettingsContent() {
       sensitiveWords: wordsArray.length > 0 ? wordsArray : DEFAULT_SENSITIVE_WORDS,
       cronSecretKey: cronSecret.trim(),
       geminiApiKey: geminiApiKey.trim(),
-      geminiModel: geminiModel.trim() || 'gemini-2.5-flash',
+      geminiModel: geminiModel.trim() || 'gemini-3.8-flash',
       aiAutoHighlightEnabled,
       aiMultiPageRewriteEnabled,
       aiKnowledgeBase: updatedKb,
@@ -1306,9 +1316,9 @@ function SettingsContent() {
                     onChange={(e) => setGeminiModel(e.target.value)}
                     className="w-full px-3 py-2.5 rounded-xl border border-[#E2E8F0] bg-white text-xs font-semibold text-slate-800 focus:outline-none focus:border-indigo-400"
                   >
-                    <option value="gemini-2.5-flash">Gemini 2.5 Flash (Recommended)</option>
-                    <option value="gemini-2.5-pro">Gemini 2.5 Pro (Deep Copy)</option>
-                    <option value="gemini-2.0-flash">Gemini 2.0 Flash</option>
+                    <option value="gemini-3.8-flash">Gemini 3.8 Flash (Recommended — Free Tier)</option>
+                    <option value="gemini-3.8-pro">Gemini 3.8 Pro (Deep Copy)</option>
+                    <option value="gemini-2.5-flash">Gemini 2.5 Flash (Legacy)</option>
                   </select>
                 </div>
               </div>
