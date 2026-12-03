@@ -38,6 +38,8 @@
     "eslint-config-next": "16.4.6"
   },
   "overrides": {
+    "cross-spawn": "^7.1.0",
+    "flatted": "^3.5.0",
     "minimatch": "^11.0.1",
     "sharp": "^0.35.5"
   }
