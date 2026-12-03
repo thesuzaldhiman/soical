@@ -10,12 +10,12 @@ import {
   PostPerformanceMetric,
 } from '@/types';
 
-export const DEFAULT_GEMINI_MODEL = 'gemini-3.8-flash';
+export const DEFAULT_GEMINI_MODEL = 'gemini-3.5-flash-lite';
 
 export const SUPPORTED_GEMINI_MODELS = [
-  { id: 'gemini-3.8-flash', label: 'Gemini 3.8 Flash (Recommended — Free Tier & Fast)' },
-  { id: 'gemini-3.8-pro', label: 'Gemini 3.8 Pro (Deep Reasoning & Copy)' },
-  { id: 'gemini-2.5-flash', label: 'Gemini 2.5 Flash (Legacy)' },
+  { id: 'gemini-3.5-flash-lite', label: 'Gemini 3.5 Flash-Lite (Free Tier & Fast)' },
+  { id: 'gemini-3.8-flash', label: 'Gemini 3.8 Flash' },
+  { id: 'gemini-3.5-flash', label: 'Gemini 3.5 Flash' },
 ] as const;
 
 const DEPRECATED_MODELS = new Set([
@@ -158,6 +158,53 @@ interface GeminiCallOptions {
   jsonMode?: boolean;
   temperature?: number;
   maxOutputTokens?: number;
+  _retryAttempted?: boolean;
+}
+
+const discoveredModelByKey = new Map<string, string>();
+
+async function resolveFallbackGeminiModel(
+  apiKey: string,
+  failedModel: string,
+  errorMessage: string
+): Promise<string | null> {
+  // 1. Check if Google API error explicitly tells us which model to use
+  const suggestedMatch = errorMessage.match(/use\s+models\/([a-zA-Z0-9._-]+)/i);
+  if (suggestedMatch?.[1] && suggestedMatch[1] !== failedModel) {
+    return suggestedMatch[1];
+  }
+
+  // 2. Query ListModels for this specific API key to find an active generateContent model
+  try {
+    const listUrl = `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(
+      apiKey
+    )}`;
+    const listRes = await fetch(listUrl);
+    if (!listRes.ok) return null;
+    const listData = await listRes.json().catch(() => ({}));
+    const models: Array<{ name?: string; supportedGenerationMethods?: string[] }> =
+      Array.isArray(listData?.models) ? listData.models : [];
+
+    const candidates = models
+      .filter(
+        (m) =>
+          m.name &&
+          Array.isArray(m.supportedGenerationMethods) &&
+          m.supportedGenerationMethods.includes('generateContent')
+      )
+      .map((m) => String(m.name).replace(/^models\//, ''))
+      .filter((name) => name !== failedModel && /gemini/i.test(name));
+
+    const preferred =
+      candidates.find((n) => /flash-lite/i.test(n) && !/^gemini-[12]\./i.test(n)) ||
+      candidates.find((n) => /flash/i.test(n) && !/^gemini-[12]\./i.test(n)) ||
+      candidates.find((n) => /flash/i.test(n)) ||
+      candidates[0];
+
+    return preferred || null;
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -195,7 +242,8 @@ export async function callGemini<T = string>(opts: GeminiCallOptions): Promise<T
     throw new Error('Google Gemini API Key is not configured for this user.');
   }
 
-  const model = normalizeGeminiModel(opts.model);
+  const cachedWorking = discoveredModelByKey.get(apiKey);
+  const model = cachedWorking || normalizeGeminiModel(opts.model);
   const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
     model
   )}:generateContent?key=${encodeURIComponent(apiKey)}`;
@@ -236,10 +284,14 @@ export async function callGemini<T = string>(opts: GeminiCallOptions): Promise<T
       const errMessage =
         data?.error?.message || `Gemini API request failed with status ${res.status}`;
       if (
-        model !== DEFAULT_GEMINI_MODEL &&
+        !opts._retryAttempted &&
         /no longer available|not found|not supported|deprecated/i.test(errMessage)
       ) {
-        return callGemini<T>({ ...opts, model: DEFAULT_GEMINI_MODEL });
+        const fallbackModel = await resolveFallbackGeminiModel(apiKey, model, errMessage);
+        if (fallbackModel && fallbackModel !== model) {
+          discoveredModelByKey.set(apiKey, fallbackModel);
+          return callGemini<T>({ ...opts, model: fallbackModel, _retryAttempted: true });
+        }
       }
       throw new Error(errMessage);
     }
@@ -275,7 +327,8 @@ export async function testGeminiApiKey(
       temperature: 0,
       maxOutputTokens: 32,
     });
-    return { ok: true, model, reply };
+    const activeModel = discoveredModelByKey.get(apiKey.trim()) || normalizeGeminiModel(model);
+    return { ok: true, model: activeModel, reply };
   } catch (err: unknown) {
     return {
       ok: false,

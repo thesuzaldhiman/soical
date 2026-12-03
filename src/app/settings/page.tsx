@@ -203,7 +203,7 @@ function SettingsContent() {
   const defaultKb: AIKnowledgeBase = INITIAL_SETTINGS.aiKnowledgeBase!;
   const [geminiApiKey, setGeminiApiKey] = useState(settings?.geminiApiKey || '');
   const [showGeminiKey, setShowGeminiKey] = useState(false);
-  const geminiModel = 'gemini-3.8-flash';
+  const geminiModel = 'gemini-3.5-flash-lite';
   const [aiAutoHighlightEnabled, setAiAutoHighlightEnabled] = useState(
     settings?.aiAutoHighlightEnabled ?? true
   );
@@ -814,7 +814,7 @@ function SettingsContent() {
       sensitiveWords: wordsArray.length > 0 ? wordsArray : DEFAULT_SENSITIVE_WORDS,
       cronSecretKey: cronSecret.trim(),
       geminiApiKey: geminiApiKey.trim(),
-      geminiModel: geminiModel.trim() || 'gemini-3.8-flash',
+      geminiModel: 'gemini-3.5-flash-lite',
       aiAutoHighlightEnabled,
       aiMultiPageRewriteEnabled,
       aiKnowledgeBase: updatedKb,
@@ -1268,7 +1268,7 @@ function SettingsContent() {
                       Google Gemini API Key
                     </label>
                     <span className="px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-700 border border-indigo-200 text-[10px] font-bold">
-                      Model: Gemini 3.8 Flash
+                      Model: Gemini 3.5 Flash-Lite (Auto)
                     </span>
                   </div>
                   <div className="relative flex items-center gap-2">
