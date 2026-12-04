@@ -3,7 +3,7 @@ import fs from 'fs';
 import path from 'path';
 import { SigTemplate } from '@/types';
 import { getMediaFromDb } from '@/lib/db/mysql';
-import { cleanHeadlineText } from '@/lib/utils/text-decoder';
+import { cleanHeadlineText, stripEmojisForCard } from '@/lib/utils/text-decoder';
 import { splitLinesWithHighlights } from '@/lib/utils/highlight-segments';
 
 export interface GenerateCardOptions {
@@ -265,8 +265,11 @@ export async function generateServerCardImage(options: GenerateCardOptions): Pro
   ensureFontsRegistered();
 
   const { subtitle, featuredImageUrl, template, siteName } = options;
-  const headline = cleanHeadlineText(options.headline || '');
-  const cleanSubtitle = subtitle ? cleanHeadlineText(subtitle) : undefined;
+  const headline = stripEmojisForCard(cleanHeadlineText(options.headline || ''));
+  const cleanSubtitle = subtitle ? stripEmojisForCard(cleanHeadlineText(subtitle)) : undefined;
+  const cleanHighlightPhrase = options.highlightPhrase
+    ? stripEmojisForCard(cleanHeadlineText(options.highlightPhrase))
+    : undefined;
 
   const width = Math.max(300, template?.canvasWidth || 1200);
   const height = Math.max(300, template?.canvasHeight || 630);
@@ -466,7 +469,7 @@ export async function generateServerCardImage(options: GenerateCardOptions): Pro
   }
 
   const highlightColor = tBox.highlightColor || '#FBBF24';
-  const segmentedHeadlineLines = splitLinesWithHighlights(headlineLines, options.highlightPhrase);
+  const segmentedHeadlineLines = splitLinesWithHighlights(headlineLines, cleanHighlightPhrase);
 
   const headlineTspans = segmentedHeadlineLines
     .map((segments, idx) => {

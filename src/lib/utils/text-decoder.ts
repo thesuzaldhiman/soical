@@ -92,6 +92,20 @@ export function decodeHtmlEntities(str: string): string {
 }
 
 /**
+ * Removes Unicode emojis, pictographs, variation selectors, and symbol glyphs that render
+ * as missing-glyph hex boxes ([01F 633]) in server-side Sharp/librsvg SVG fonts.
+ * Preserves all Devanagari, Gurmukhi, Latin, digits, currency (₹/$/€), and punctuation.
+ */
+export function stripEmojisForCard(str: string): string {
+  if (!str || typeof str !== 'string') return '';
+  return str
+    .replace(/(?:\p{Extended_Pictographic}|\p{Emoji_Presentation}|[\u{1F000}-\u{1FAFF}\u2600-\u27BF\uFE0E\uFE0F\u20E3])+/gu, ' ')
+    .replace(/\u200D+/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/**
  * Clean and normalize headline text for news cards, social posts, and thumbnails.
  */
 export function cleanHeadlineText(str: string): string {

@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { stripEmojisForCard } from '@/lib/utils/text-decoder';
 import {
   analyzePerformanceWithAI,
   callGemini,
@@ -64,7 +65,7 @@ Original Headline: "${headline}"
 Context: "${String(body.context || '').slice(0, 600)}"
 
 Task:
-1. Rewrite the headline into a punchy, high-CTR clickbait headline (7-14 words) in the EXACT same language & script.
+1. Rewrite the headline into a punchy, high-CTR clickbait headline (7-14 words) in the EXACT same language & script. STRICTLY DO NOT include any emojis or pictographs in "title" (pure text & punctuation only).
 2. Pick 1 to 3 impactful consecutive words VERBATIM from your rewritten headline to highlight in accent color.
 
 Return JSON ONLY:
@@ -75,7 +76,7 @@ Return JSON ONLY:
 }`,
         });
 
-        const finalTitle = (res?.title || headline).trim();
+        const finalTitle = stripEmojisForCard((res?.title || headline).trim());
         const highlightPhrase = verifyHighlightInHeadline(finalTitle, res?.highlightPhrase);
         if (config.email && kb.autoLearnFromIncoming) {
           recordLearnedTitlesToKnowledgeBase(config.email, [

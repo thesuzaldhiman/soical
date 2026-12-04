@@ -1,6 +1,7 @@
 import { NextRequest } from 'next/server';
 import type { RowDataPacket } from 'mysql2/promise';
 import { getDbPool, initDbTables } from '@/lib/db/mysql';
+import { stripEmojisForCard } from '@/lib/utils/text-decoder';
 import {
   AIKnowledgeBase,
   AIKnowledgeExample,
@@ -544,8 +545,8 @@ TASK:
 For EACH target page in the list above, generate a DISTINCT, unique entry so no two pages publish identical text or visuals:
 1. "title": ${
     rewriteTitles
-      ? 'If "presetTitle" is non-empty you may polish it slightly, otherwise write a unique, high-CTR clickbait headline (7-14 words) in the EXACT same language & script as the Original Headline, using a different hook angle for each page (curiosity, shock, urgency, question, number/fact).'
-      : 'Use the presetTitle if provided, otherwise keep the Original Headline.'
+      ? 'If "presetTitle" is non-empty you may polish it slightly, otherwise write a unique, high-CTR clickbait headline (7-14 words) in the EXACT same language & script as the Original Headline, using a different hook angle for each page (curiosity, shock, urgency, question, number/fact). STRICTLY DO NOT include any emojis or pictographs in "title" (pure text & punctuation only).'
+      : 'Use the presetTitle if provided, otherwise keep the Original Headline. STRICTLY no emojis in "title".'
   }
 2. "highlightPhrase": Pick 1 to 3 impactful consecutive words (or up to 2 short phrases separated by comma) VERBATIM from THIS page's own "title" so the graphic designer renders them in a contrasting highlight color.
 3. "caption": Write a unique, engaging social media post caption (2-4 short punchy lines) in the EXACT same language as the news. Do NOT include any URLs in caption. Make each page's caption wording fresh and different.
@@ -587,7 +588,9 @@ Return strict JSON ONLY:
   const variations: MultiPageVariationOutput[] = targetPages.map((pg, idx) => {
     const matched =
       rawList.find((v) => v.pageId === pg.id) || rawList[idx] || {};
-    const finalTitle = (matched.title || opts.existingTitles?.[idx] || opts.baseTitle).trim();
+    const finalTitle = stripEmojisForCard(
+      (matched.title || opts.existingTitles?.[idx] || opts.baseTitle).trim()
+    );
     const finalHighlight = verifyHighlightInHeadline(finalTitle, matched.highlightPhrase);
     const hashtags = Array.isArray(matched.hashtags)
       ? matched.hashtags
@@ -653,7 +656,7 @@ Target Platform: ${opts.platform || 'youtube'}
 Base Hashtags Preference: "${opts.customHashtags || ''}"
 
 TASK:
-1. "title": Rewrite into an irresistible, high-CTR clickbait title (max 85 characters so it fits cleanly on YouTube Shorts & Reel cards) in the EXACT same language & script as the Original Title.
+1. "title": Rewrite into an irresistible, high-CTR clickbait title (max 85 characters so it fits cleanly on YouTube Shorts & Reel cards) in the EXACT same language & script as the Original Title. STRICTLY DO NOT put emojis or pictographs in "title" (pure text & punctuation only).
 2. "highlightPhrase": Pick 1 to 3 impactful words VERBATIM from the rewritten "title" for Reel overlay highlighting.
 3. "description": Write a clean, engaging 2–4 line hook description + call-to-action (Subscribe / Follow / Comment) in the same language.
 4. "hashtags": Array of 5 to 8 hashtags (include #Shorts or #Reels when appropriate plus niche tags in the right language).
@@ -685,7 +688,7 @@ Return strict JSON ONLY:
     maxOutputTokens: 1024,
   });
 
-  const finalTitle = (res?.title || opts.rawTitle).trim().slice(0, 100);
+  const finalTitle = stripEmojisForCard((res?.title || opts.rawTitle).trim()).slice(0, 100);
   const highlightPhrase = verifyHighlightInHeadline(finalTitle, res?.highlightPhrase);
   const hashtags = (Array.isArray(res?.hashtags) ? res.hashtags : ['#Shorts', '#Viral'])
     .map((h) => String(h).trim())

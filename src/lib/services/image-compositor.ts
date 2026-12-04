@@ -1,5 +1,5 @@
 import { SigTemplate } from '@/types';
-import { cleanHeadlineText } from '@/lib/utils/text-decoder';
+import { cleanHeadlineText, stripEmojisForCard } from '@/lib/utils/text-decoder';
 import { splitLinesWithHighlights } from '@/lib/utils/highlight-segments';
 
 export interface ComposeCardOptions {
@@ -20,8 +20,9 @@ export async function renderTemplateToCanvas(
   options: ComposeCardOptions
 ): Promise<string> {
   const rawHeadline = options.headline || '';
-  const headline = cleanHeadlineText(rawHeadline);
-  const { template, highlightPhrase = '', featuredImageUrl = '', omitFeaturedImage = false } = options;
+  const headline = stripEmojisForCard(cleanHeadlineText(rawHeadline));
+  const { template, featuredImageUrl = '', omitFeaturedImage = false } = options;
+  const highlightPhrase = stripEmojisForCard(options.highlightPhrase || '');
 
   const width = template.canvasWidth || 1200;
   const height = template.canvasHeight || 630;
