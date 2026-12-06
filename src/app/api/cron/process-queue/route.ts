@@ -241,16 +241,25 @@ async function handleProcessQueue(request: NextRequest) {
           continue;
         }
 
-        // IMMEDIATELY MARK STATUS AS 'publishing' in DB row so concurrent browser tab checks see it as non-scheduled
+        // IMMEDIATELY MARK STATUS AS 'publishing' in DB row so concurrent browser tab checks see it as non-scheduled.
+        // CRITICAL: If MySQL UPDATE fails (e.g. quota exceeded / UPDATE denied / connection error), ABORT dispatch!
+        // Never dispatch to social platforms if we cannot persist the lock, otherwise cron will re-post infinitely.
         posts[i] = {
           ...post,
           status: 'publishing',
           updatedAt: new Date().toISOString(),
         };
-        await pool.query(
-          'UPDATE app_user_data SET posts = ?, updated_at = NOW() WHERE email = ?',
-          [JSON.stringify(posts), email]
-        ).catch(() => {});
+        try {
+          await pool.query(
+            'UPDATE app_user_data SET posts = ?, updated_at = NOW() WHERE email = ?',
+            [JSON.stringify(posts), email]
+          );
+        } catch (lockErr: unknown) {
+          const lockMsg = lockErr instanceof Error ? lockErr.message : String(lockErr);
+          console.error(`[Process Queue] CRITICAL: Failed to lock post ${post.id} as 'publishing' in MySQL (${lockMsg}). Aborting dispatch to prevent duplicate posting.`);
+          posts[i] = post; // revert in-memory status
+          break;
+        }
 
         await ensureFreshYouTubeTokensForUser(
           pool,
@@ -351,7 +360,7 @@ async function handleProcessQueue(request: NextRequest) {
                 isToday: true,
               };
             });
-            performances = [...newPerfs, ...performances];
+            performances = [...newPerfs, ...performances].slice(0, 300);
           }
 
           // Generate audit logs
@@ -372,7 +381,13 @@ async function handleProcessQueue(request: NextRequest) {
             error: r.error,
             timestamp: nowIso,
           }));
-          logs = [...cronLogs, ...logs].slice(0, 1000);
+          logs = [...cronLogs, ...logs].slice(0, 150);
+
+          // Persist status immediately after each post so a later timeout never leaves it as 'publishing'
+          await pool.query(
+            'UPDATE app_user_data SET posts = ?, updated_at = NOW() WHERE email = ?',
+            [JSON.stringify(posts), email]
+          ).catch((e) => console.warn(`[Server Cron Queue] Per-post persist warning for ${post.id}:`, e));
 
           totalDispatched++;
           userModified = true;

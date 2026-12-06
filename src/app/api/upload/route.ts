@@ -43,8 +43,12 @@ export async function POST(request: NextRequest) {
 
     fs.writeFileSync(filePath, buffer);
 
-    // Save to MySQL for permanent persistence across deployments
-    saveMediaToDb(filename, file.type || 'application/octet-stream', buffer).catch(() => {});
+    // Only persist small non-video assets (<= 512 KB) to MySQL app_media_storage
+    // to prevent large MP4 reels from exhausting Hostinger MySQL disk quota.
+    const isVideo = (file.type || '').startsWith('video/') || ext === '.mp4' || ext === '.webm';
+    if (!isVideo && buffer.length <= 512 * 1024) {
+      saveMediaToDb(filename, file.type || 'application/octet-stream', buffer).catch(() => {});
+    }
 
     const publicUrl = `/uploads/${filename}`;
 
