@@ -1,4 +1,5 @@
 import mysql from 'mysql2/promise';
+import path from 'path';
 
 let pool: mysql.Pool | null = null;
 let tablesInitialized = false;
@@ -358,5 +359,23 @@ export async function getMediaFromDb(id: string): Promise<{ mimeType: string; da
   } catch (err) {
     console.warn('[MySQL Media Storage] Fetch failed:', err);
     return null;
+  }
+}
+
+/**
+ * Deletes binary media from MySQL app_media_storage table by id or filename.
+ */
+export async function deleteMediaFromDb(id: string): Promise<void> {
+  const pool = getDbPool();
+  if (!pool || !id) return;
+  try {
+    const cleanId = id.replace(/^\/+/, '').trim();
+    const filename = path.basename(cleanId);
+    await pool.query(
+      'DELETE FROM app_media_storage WHERE id = ? OR id = ?',
+      [cleanId, filename]
+    );
+  } catch (err) {
+    console.warn('[MySQL Media Storage] Delete failed:', err);
   }
 }

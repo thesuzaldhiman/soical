@@ -1,5 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getDbPool, initDbTables } from '@/lib/db/mysql';
+import fs from 'fs';
+import path from 'path';
+import { getDbPool, initDbTables, deleteMediaFromDb } from '@/lib/db/mysql';
 import { Post } from '@/types';
 import { sanitizePostMedia } from '@/lib/utils/media-storage';
 
@@ -264,6 +266,7 @@ export async function DELETE(request: NextRequest) {
 
     const currentPosts = parsePosts(rows[0].posts);
     const deleteSet = new Set(postIds);
+    const postsToDelete = currentPosts.filter((p) => deleteSet.has(p.id));
     const remainingPosts = currentPosts.filter((p) => !deleteSet.has(p.id));
 
     await pool.query(
@@ -271,10 +274,50 @@ export async function DELETE(request: NextRequest) {
       [JSON.stringify(remainingPosts), email]
     );
 
+    // Clean up associated uploaded images/videos from both disk (public/uploads) and MySQL (app_media_storage),
+    // skipping any media still referenced by remaining posts.
+    const extractUploadRelPath = (url?: string): string | null => {
+      if (!url || typeof url !== 'string') return null;
+      const idx = url.indexOf('/uploads/');
+      if (idx === -1) return null;
+      const rel = url.slice(idx + 1).split('?')[0].split('#')[0].trim();
+      if (!rel || rel.includes('..')) return null;
+      return rel;
+    };
+
+    const stillReferenced = new Set<string>();
+    for (const p of remainingPosts) {
+      const m = extractUploadRelPath(p.mediaUrl);
+      if (m) stillReferenced.add(m);
+      const t = extractUploadRelPath((p as any).thumbnailUrl);
+      if (t) stillReferenced.add(t);
+    }
+
+    const mediaToCleanup = new Set<string>();
+    for (const p of postsToDelete) {
+      const m = extractUploadRelPath(p.mediaUrl);
+      if (m && !stillReferenced.has(m)) mediaToCleanup.add(m);
+      const t = extractUploadRelPath((p as any).thumbnailUrl);
+      if (t && !stillReferenced.has(t)) mediaToCleanup.add(t);
+    }
+
+    for (const relPath of mediaToCleanup) {
+      const diskPath = path.join(process.cwd(), 'public', relPath);
+      try {
+        if (fs.existsSync(diskPath)) {
+          fs.unlinkSync(diskPath);
+        }
+      } catch (fsErr) {
+        console.warn('[API Posts DELETE] Disk media cleanup warning:', fsErr);
+      }
+      await deleteMediaFromDb(relPath);
+    }
+
     return NextResponse.json({
       success: true,
-      message: `Successfully deleted ${postIds.length} post(s) from database`,
+      message: `Successfully deleted ${postIds.length} post(s) and ${mediaToCleanup.size} media file(s) from database`,
       deletedCount: postIds.length,
+      cleanedMediaCount: mediaToCleanup.size,
       remainingCount: remainingPosts.length,
     });
   } catch (err: unknown) {
