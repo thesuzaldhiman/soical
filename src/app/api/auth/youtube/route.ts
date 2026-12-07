@@ -6,18 +6,24 @@ export async function GET(request: NextRequest) {
   const baseUrl = getBaseUrl(request);
 
   const searchParams = request.nextUrl.searchParams;
+  const paramClientId = (searchParams.get('client_id') || '').trim();
+  const paramClientSecret = (searchParams.get('client_secret') || '').trim();
+
   let clientId = (
-    searchParams.get('client_id') ||
+    paramClientId ||
     process.env.YOUTUBE_CLIENT_ID ||
     process.env.GOOGLE_CLIENT_ID ||
     process.env.NEXT_PUBLIC_GOOGLE_CLIENT_ID || ''
   ).trim();
 
-  let clientSecret = (
-    searchParams.get('client_secret') ||
-    process.env.YOUTUBE_CLIENT_SECRET ||
-    process.env.GOOGLE_CLIENT_SECRET || ''
-  ).trim();
+  // Only fall back to env secrets when not overriding with a different custom client_id
+  let clientSecret = paramClientSecret;
+  if (!clientSecret && !paramClientId) {
+    clientSecret = (
+      process.env.YOUTUBE_CLIENT_SECRET ||
+      process.env.GOOGLE_CLIENT_SECRET || ''
+    ).trim();
+  }
 
   // If user is logged in, resolve YouTube Client credentials from MySQL if not provided
   const userCookie =
@@ -64,6 +70,11 @@ export async function GET(request: NextRequest) {
   if (!clientId) {
     return NextResponse.redirect(
       new URL('/settings?error=youtube_client_id_missing', baseUrl)
+    );
+  }
+  if (!clientSecret) {
+    return NextResponse.redirect(
+      new URL('/settings?error=youtube_client_secret_missing', baseUrl)
     );
   }
 
