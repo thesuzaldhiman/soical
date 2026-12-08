@@ -115,7 +115,44 @@ function AnalyticsContent() {
   const [isLoadingComments, setIsLoadingComments] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [isAnalyzingAi, setIsAnalyzingAi] = useState(false);
+  const [creatingReelForPostId, setCreatingReelForPostId] = useState<string | null>(null);
   const [aiAnalyzeError, setAiAnalyzeError] = useState<string | null>(null);
+
+  const handleQuickCreateReel = async (perfPost: PostPerformanceMetric) => {
+    if (!perfPost.mediaUrl) return;
+    setCreatingReelForPostId(perfPost.id);
+    try {
+      const targetPg = pages.find((p) => p.id === perfPost.pageId || p.pageId === perfPost.pageId);
+      const matchedAppPost = posts.find(
+        (p) => p.externalPostId === perfPost.externalPostId || p.id === perfPost.postId
+      );
+      const res = await fetch('/api/ai/reel-from-post', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email: user?.email,
+          pageId: perfPost.pageId,
+          headline: matchedAppPost?.title || (perfPost.message || '').split('\n')[0],
+          message: perfPost.message || matchedAppPost?.message,
+          photoUrl: matchedAppPost?.featuredImageUrl || perfPost.mediaUrl,
+          permalinkUrl: perfPost.permalinkUrl || matchedAppPost?.linkUrl,
+          publishMode: 'publish',
+          useAiCaption: true,
+          targetPageOverride: targetPg,
+        }),
+      });
+      const data = await res.json();
+      if (data.success) {
+        showToast(`✅ Reel created & published to ${perfPost.pageName}!`);
+      } else {
+        showToast(`❌ Reel error: ${data.error || 'Failed to publish Reel'}`);
+      }
+    } catch (err: unknown) {
+      showToast(`❌ ${err instanceof Error ? err.message : 'Network error creating Reel'}`);
+    } finally {
+      setCreatingReelForPostId(null);
+    }
+  };
   const [aiReport, setAiReport] = useState<{
     overallSummary: string;
     winningPatterns: string[];
@@ -1442,6 +1479,14 @@ function AnalyticsContent() {
           </div>
 
           <div className="flex flex-wrap items-center gap-2.5">
+            <Link
+              href={`/reel-studio?tab=viral${selectedPageId !== 'all' ? `&pageId=${encodeURIComponent(selectedPageId)}` : ''}`}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-gradient-to-r from-amber-500 to-rose-600 hover:opacity-95 text-white text-xs font-bold shadow-xs transition-all"
+            >
+              <Video className="w-3.5 h-3.5" />
+              <span>🔥 Top Posts &rarr; Create Reel</span>
+            </Link>
+
             {/* Time Filter Chips */}
             <div className="flex items-center p-1 rounded-xl bg-[#F8F9FD] border border-[#EEF1F6] overflow-x-auto">
               {[
@@ -1628,14 +1673,29 @@ function AnalyticsContent() {
                       </div>
                     </div>
 
-                    <button
-                      type="button"
-                      onClick={() => handleOpenComments(post)}
-                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-gradient-to-r from-[#FF007A] to-[#FF4E98] hover:opacity-95 text-white text-xs font-bold shadow-xs transition-all cursor-pointer"
-                    >
-                      <MessageCircle className="w-3.5 h-3.5" />
-                      <span>Comments &amp; Reply ({displayCommentsCount})</span>
-                    </button>
+                    <div className="flex items-center gap-2 flex-wrap">
+                      {post.mediaUrl && post.postType !== 'video' && (
+                        <button
+                          type="button"
+                          onClick={() => handleQuickCreateReel(post)}
+                          disabled={creatingReelForPostId === post.id}
+                          className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-slate-900 hover:bg-black text-white text-xs font-bold shadow-xs transition-all disabled:opacity-60 cursor-pointer"
+                          title="Create 9:16 Reel from this post using Reel Studio template + AI caption & publish to this page"
+                        >
+                          <Video className={`w-3.5 h-3.5 ${creatingReelForPostId === post.id ? 'animate-spin' : 'text-amber-400'}`} />
+                          <span>{creatingReelForPostId === post.id ? 'Creating Reel...' : 'Create Reel'}</span>
+                        </button>
+                      )}
+
+                      <button
+                        type="button"
+                        onClick={() => handleOpenComments(post)}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-gradient-to-r from-[#FF007A] to-[#FF4E98] hover:opacity-95 text-white text-xs font-bold shadow-xs transition-all cursor-pointer"
+                      >
+                        <MessageCircle className="w-3.5 h-3.5" />
+                        <span>Comments &amp; Reply ({displayCommentsCount})</span>
+                      </button>
+                    </div>
                   </div>
                 </div>
               );

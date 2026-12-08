@@ -1,13 +1,16 @@
 'use client';
 
-import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react';
+import React, { useState, useEffect, useRef, useMemo, useCallback, Suspense } from 'react';
 import Link from 'next/link';
-import { useRouter } from 'next/navigation';
+import { useRouter, useSearchParams } from 'next/navigation';
 import { AppShell } from '@/components/layout/AppShell';
 import { useApp } from '@/lib/context/app-context';
 import { SigTemplate, VideoMotionEffect, VideoOverlayType } from '@/types';
 import { INITIAL_REEL_TEMPLATES } from '@/lib/state/mock-data';
 import { renderTemplateToCanvas } from '@/lib/services/image-compositor';
+import { rankTopPostsForReels, RankedReelCandidate } from '@/lib/utils/viral-reel-ranker';
+import { formatCompactNumber } from '@/lib/utils/formatters';
+import { SocialIcon } from '@/components/ui/SocialIcon';
 
 function getAspectRatioLabel(w: number, h: number): string {
   if (!w || !h) return '9:16 Reel';
@@ -57,6 +60,11 @@ import {
   AlignLeft,
   AlignCenter,
   AlignRight,
+  Flame,
+  RefreshCw,
+  Loader2,
+  TrendingUp,
+  Zap,
 } from 'lucide-react';
 
 // ── Built-in Animation Effects ──
@@ -1011,11 +1019,172 @@ function ReelLiveMockupPreview({
 }
 
 export default function ReelStudioPage() {
-  const router = useRouter();
-  const { user, settings, reelTemplates, saveReelTemplate, deleteReelTemplate } = useApp();
+  return (
+    <Suspense fallback={<div className="p-8 text-xs text-slate-500">Loading Reel Studio...</div>}>
+      <ReelStudioContent />
+    </Suspense>
+  );
+}
 
-  // Active top-level tab: 'templates' | 'editor' | 'motion' | 'generator'
-  const [activeTab, setActiveTab] = useState<'templates' | 'editor' | 'motion' | 'generator'>('templates');
+function ReelStudioContent() {
+  const router = useRouter();
+  const searchParams = useSearchParams();
+  const {
+    user,
+    settings,
+    pages,
+    posts,
+    postPerformances,
+    syncPostInsights,
+    reelTemplates,
+    saveReelTemplate,
+    deleteReelTemplate,
+  } = useApp();
+
+  const initialTabParam = searchParams?.get('tab');
+  const initialPageParam = searchParams?.get('pageId') || 'all';
+  const [activeTab, setActiveTab] = useState<'viral' | 'templates' | 'editor' | 'motion' | 'generator'>(
+    initialTabParam === 'viral' ||
+      initialTabParam === 'templates' ||
+      initialTabParam === 'editor' ||
+      initialTabParam === 'motion' ||
+      initialTabParam === 'generator'
+      ? initialTabParam
+      : 'viral'
+  );
+
+  // Viral Top Posts -> Create Reel State
+  const [viralPageFilter, setViralPageFilter] = useState<string>(initialPageParam);
+  const [viralTemplateId, setViralTemplateId] = useState<string>(
+    reelTemplates.find((t) => t.isDefault)?.id || reelTemplates[0]?.id || 'tmpl_reel_breaking'
+  );
+  const [viralPublishMode, setViralPublishMode] = useState<'publish' | 'draft'>('publish');
+  const [viralUseAiCaption, setViralUseAiCaption] = useState<boolean>(true);
+  const [isSyncingViralInsights, setIsSyncingViralInsights] = useState(false);
+  const [creatingReelPostId, setCreatingReelPostId] = useState<string | null>(null);
+  const [createdReelResults, setCreatedReelResults] = useState<
+    Record<
+      string,
+      {
+        status: 'published' | 'draft' | 'failed';
+        videoUrl?: string;
+        postUrl?: string;
+        reelTitle?: string;
+        error?: string;
+      }
+    >
+  >({});
+
+  useEffect(() => {
+    const tabParam = searchParams?.get('tab');
+    if (
+      tabParam === 'viral' ||
+      tabParam === 'templates' ||
+      tabParam === 'editor' ||
+      tabParam === 'motion' ||
+      tabParam === 'generator'
+    ) {
+      setActiveTab(tabParam);
+    }
+    const pageParam = searchParams?.get('pageId');
+    if (pageParam) setViralPageFilter(pageParam);
+  }, [searchParams]);
+
+  useEffect(() => {
+    if (reelTemplates.length > 0 && !reelTemplates.some((t) => t.id === viralTemplateId)) {
+      setViralTemplateId(reelTemplates.find((t) => t.isDefault)?.id || reelTemplates[0].id);
+    }
+  }, [reelTemplates, viralTemplateId]);
+
+  useEffect(() => {
+    if (activeTab === 'viral' && pages.length > 0 && postPerformances.length === 0) {
+      syncPostInsights();
+    }
+  }, [activeTab, pages.length, postPerformances.length, syncPostInsights]);
+
+  const viralCandidates = useMemo(
+    () =>
+      rankTopPostsForReels(postPerformances, posts, pages, {
+        pageId: viralPageFilter,
+      }),
+    [postPerformances, posts, pages, viralPageFilter]
+  );
+
+  const viralPageCounts = useMemo(() => {
+    const all = rankTopPostsForReels(postPerformances, posts, pages, { pageId: 'all' });
+    const counts = new Map<string, { name: string; count: number; topViews: number }>();
+    for (const c of all) {
+      const prev = counts.get(c.pageId);
+      if (!prev) {
+        counts.set(c.pageId, { name: c.pageName, count: 1, topViews: c.views });
+      } else {
+        prev.count += 1;
+        if (c.views > prev.topViews) prev.topViews = c.views;
+      }
+    }
+    return Array.from(counts.entries()).map(([id, info]) => ({ id, ...info }));
+  }, [postPerformances, posts, pages]);
+
+  const handleSyncViralInsights = async () => {
+    setIsSyncingViralInsights(true);
+    try {
+      await syncPostInsights(viralPageFilter === 'all' ? undefined : viralPageFilter);
+    } finally {
+      setIsSyncingViralInsights(false);
+    }
+  };
+
+  const handleCreateReelFromPost = async (candidate: RankedReelCandidate) => {
+    setCreatingReelPostId(candidate.id);
+    try {
+      const targetPg = pages.find((p) => p.id === candidate.pageId || p.pageId === candidate.pageId);
+      const res = await fetch('/api/ai/reel-from-post', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email: user?.email,
+          pageId: candidate.pageId,
+          templateId: viralTemplateId,
+          headline: candidate.headline,
+          message: candidate.performance.message || candidate.headline,
+          photoUrl: candidate.photoUrl,
+          permalinkUrl: candidate.permalinkUrl,
+          publishMode: viralPublishMode,
+          useAiCaption: viralUseAiCaption,
+          targetPageOverride: targetPg,
+        }),
+      });
+      const data = await res.json();
+      setCreatedReelResults((prev) => ({
+        ...prev,
+        [candidate.id]: {
+          status: data.status || (data.success ? 'published' : 'failed'),
+          videoUrl: data.videoUrl,
+          postUrl: data.postUrl,
+          reelTitle: data.reelTitle,
+          error: data.error,
+        },
+      }));
+    } catch (err: unknown) {
+      setCreatedReelResults((prev) => ({
+        ...prev,
+        [candidate.id]: {
+          status: 'failed',
+          error: err instanceof Error ? err.message : 'Network error creating Reel',
+        },
+      }));
+    } finally {
+      setCreatingReelPostId(null);
+    }
+  };
+
+  const handleLoadViralIntoEditor = (candidate: RankedReelCandidate) => {
+    setSelectedTemplateId(viralTemplateId);
+    setGenHeadline(candidate.headline);
+    setGenPhotoUrl(candidate.photoUrl);
+    setGenHighlight('');
+    setActiveTab('generator');
+  };
 
   // Selected template id
   const [selectedTemplateId, setSelectedTemplateId] = useState<string>(
@@ -2108,6 +2277,17 @@ export default function ReelStudioPage() {
           <div className="relative z-10 flex items-center gap-1.5 bg-white/10 p-1.5 rounded-2xl border border-white/15 shrink-0 flex-wrap">
             <button
               type="button"
+              onClick={() => setActiveTab('viral')}
+              className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-all cursor-pointer ${
+                activeTab === 'viral'
+                  ? 'bg-gradient-to-r from-amber-500 to-rose-600 text-white shadow-md'
+                  : 'text-slate-300 hover:text-white'
+              }`}
+            >
+              🔥 Viral → Create Reel ({viralCandidates.length})
+            </button>
+            <button
+              type="button"
               onClick={() => setActiveTab('templates')}
               className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-all cursor-pointer ${
                 activeTab === 'templates'
@@ -2157,6 +2337,271 @@ export default function ReelStudioPage() {
           <div className="p-3.5 bg-emerald-50 border border-emerald-200 rounded-2xl text-emerald-900 text-xs font-bold flex items-center gap-2.5 shadow-xs">
             <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
             <span>{saveMessage}</span>
+          </div>
+        )}
+
+        {/* ══════════════════════════════════════════════════════════════════ */}
+        {/* TAB 0: VIRAL TOP POSTS -> 1-CLICK CREATE & PUBLISH REEL */}
+        {/* ══════════════════════════════════════════════════════════════════ */}
+        {activeTab === 'viral' && (
+          <div className="space-y-5">
+            {/* Engine Control Header */}
+            <div className="bg-white rounded-3xl border border-[#EEF1F6] p-5 shadow-xs space-y-4">
+              <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+                <div>
+                  <h2 className="text-base font-black text-slate-900 flex items-center gap-2">
+                    <Flame className="w-5 h-5 text-rose-600" />
+                    <span>Top-Performing Posts → 1-Click Auto Reel &amp; Publish</span>
+                  </h2>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    Har page ke sabse zyada views/reach wale image posts automatically top par rank hote hain. Ek click mein Reel Studio template + AI caption ke saath Reel banakar usi page par publish karein.
+                  </p>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={handleSyncViralInsights}
+                  disabled={isSyncingViralInsights}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-slate-900 hover:bg-black text-white text-xs font-bold transition-all cursor-pointer disabled:opacity-60 shrink-0 self-start lg:self-center"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${isSyncingViralInsights ? 'animate-spin' : ''}`} />
+                  <span>{isSyncingViralInsights ? 'Syncing Live Views...' : 'Refresh Page Views'}</span>
+                </button>
+              </div>
+
+              {/* Reel Settings Bar (Template + Publish Mode + AI Toggle) */}
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-3 p-4 rounded-2xl bg-[#F8F9FD] border border-[#EEF1F6]">
+                <div>
+                  <label className="text-[11px] font-bold text-slate-700 block mb-1">
+                    Reel Studio Template
+                  </label>
+                  <select
+                    value={viralTemplateId}
+                    onChange={(e) => setViralTemplateId(e.target.value)}
+                    className="w-full px-3 py-2 rounded-xl border border-slate-200 bg-white text-xs font-bold text-slate-900"
+                  >
+                    {reelTemplates.map((t) => (
+                      <option key={t.id} value={t.id}>
+                        {t.name} ({t.videoConfig?.durationSeconds || 15}s • {t.videoConfig?.effect || 'motion'})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label className="text-[11px] font-bold text-slate-700 block mb-1">
+                    Action on &quot;Create Reel&quot;
+                  </label>
+                  <select
+                    value={viralPublishMode}
+                    onChange={(e) => setViralPublishMode(e.target.value as 'publish' | 'draft')}
+                    className="w-full px-3 py-2 rounded-xl border border-slate-200 bg-white text-xs font-bold text-slate-900"
+                  >
+                    <option value="publish">⚡ Create Reel &amp; Publish Live to Page</option>
+                    <option value="draft">📝 Create Reel &amp; Save as Draft</option>
+                  </select>
+                </div>
+
+                <div className="flex items-end">
+                  <label className="w-full flex items-center justify-between gap-2 px-3 py-2 rounded-xl border border-indigo-200 bg-indigo-50/70 cursor-pointer">
+                    <div className="min-w-0">
+                      <span className="text-xs font-extrabold text-indigo-950 block">
+                        ✨ AI Title, Highlight &amp; Caption
+                      </span>
+                      <span className="text-[10px] text-indigo-700 block truncate">
+                        {settings?.geminiApiKey ? 'Gemini Key Connected' : 'Uses post text (add Gemini key for AI)'}
+                      </span>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={viralUseAiCaption}
+                      onChange={(e) => setViralUseAiCaption(e.target.checked)}
+                      className="w-4 h-4 rounded text-indigo-600 shrink-0"
+                    />
+                  </label>
+                </div>
+              </div>
+
+              {/* Per-Page Individual Filter Pills */}
+              {viralPageCounts.length > 0 && (
+                <div className="flex items-center gap-1.5 flex-wrap pt-1">
+                  <button
+                    type="button"
+                    onClick={() => setViralPageFilter('all')}
+                    className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-all cursor-pointer ${
+                      viralPageFilter === 'all'
+                        ? 'bg-slate-900 text-white shadow-2xs'
+                        : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                    }`}
+                  >
+                    All Pages (Top Per Page)
+                  </button>
+                  {viralPageCounts.map((pg) => (
+                    <button
+                      key={pg.id}
+                      type="button"
+                      onClick={() => setViralPageFilter(pg.id)}
+                      className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-all cursor-pointer inline-flex items-center gap-1.5 ${
+                        viralPageFilter === pg.id
+                          ? 'bg-rose-600 text-white shadow-2xs'
+                          : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                      }`}
+                    >
+                      <span>{pg.name}</span>
+                      <span className="text-[10px] opacity-80">({pg.count})</span>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {/* Ranked Candidates List */}
+            {viralCandidates.length === 0 ? (
+              <div className="bg-white rounded-3xl border border-dashed border-slate-200 p-12 text-center space-y-3">
+                <TrendingUp className="w-10 h-10 text-slate-300 mx-auto" />
+                <h3 className="text-sm font-black text-slate-800">
+                  Abhi koi synced image post metrics nahi mile
+                </h3>
+                <p className="text-xs text-slate-500 max-w-md mx-auto">
+                  Apne pages ke live views aur post metrics laane ke liye upar &quot;Refresh Page Views&quot; par click karein, ya Analytics page par live sync run karein.
+                </p>
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 gap-3">
+                {viralCandidates.map((item) => {
+                  const isCreating = creatingReelPostId === item.id;
+                  const result = createdReelResults[item.id];
+                  const isPublished = result?.status === 'published' || item.alreadyHasReel;
+
+                  return (
+                    <div
+                      key={item.id}
+                      className="bg-white rounded-2xl border border-[#EEF1F6] p-4 sm:p-5 shadow-2xs hover:border-rose-200 transition-all flex flex-col lg:flex-row lg:items-center justify-between gap-4"
+                    >
+                      {/* Left: Rank + Photo + Details */}
+                      <div className="flex items-start gap-3.5 min-w-0 flex-1">
+                        {/* eslint-disable-next-line @next/next/no-img-element */}
+                        <img
+                          src={item.photoUrl}
+                          alt={item.headline}
+                          className="w-20 h-20 rounded-2xl object-cover border border-slate-200 shrink-0"
+                        />
+                        <div className="min-w-0 flex-1 space-y-1.5">
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <span
+                              className={`px-2 py-0.5 rounded-full text-[10px] font-black ${
+                                item.pageRank === 1
+                                  ? 'bg-amber-100 text-amber-900 border border-amber-300'
+                                  : item.pageRank <= 3
+                                  ? 'bg-rose-50 text-rose-700 border border-rose-200'
+                                  : 'bg-slate-100 text-slate-600'
+                              }`}
+                            >
+                              #{item.pageRank} Top on {item.pageName}
+                            </span>
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-blue-50 text-blue-700 text-[10px] font-bold">
+                              <SocialIcon platform={item.platform} className="w-2.5 h-2.5 rounded-xs" />
+                              <span>{item.pageName}</span>
+                            </span>
+                            {item.isAutoGeneratedImage && (
+                              <span className="px-2 py-0.5 rounded-md bg-purple-50 text-purple-700 text-[10px] font-bold border border-purple-200">
+                                Auto-Image
+                              </span>
+                            )}
+                            {isPublished && (
+                              <span className="px-2 py-0.5 rounded-md bg-emerald-50 text-emerald-700 text-[10px] font-bold border border-emerald-200">
+                                ✅ Reel Ready
+                              </span>
+                            )}
+                          </div>
+
+                          <p className="text-xs sm:text-sm font-extrabold text-slate-900 line-clamp-2 leading-snug">
+                            {item.headline}
+                          </p>
+
+                          <div className="flex flex-wrap items-center gap-3 text-[11px] font-bold text-slate-500">
+                            <span className="text-slate-900">👁️ {formatCompactNumber(item.views)} Views</span>
+                            <span>📣 {formatCompactNumber(item.reach)} Reach</span>
+                            <span>🔁 {item.shares} Shares</span>
+                            <span>👍 {item.likes} Likes</span>
+                            <span className="text-indigo-600">⚡ Score: {formatCompactNumber(item.viralScore)}</span>
+                          </div>
+
+                          {result && (
+                            <div
+                              className={`mt-2 px-3 py-2 rounded-xl text-[11px] font-bold flex flex-wrap items-center justify-between gap-2 border ${
+                                result.status === 'failed'
+                                  ? 'bg-rose-50 border-rose-200 text-rose-700'
+                                  : 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                              }`}
+                            >
+                              <span>
+                                {result.status === 'published'
+                                  ? `✅ Reel published to ${item.pageName}!`
+                                  : result.status === 'draft'
+                                  ? '📝 Reel saved as Draft in Post Library!'
+                                  : `❌ ${result.error || 'Failed to publish Reel'}`}
+                              </span>
+                              <div className="flex items-center gap-2">
+                                {result.videoUrl && (
+                                  <a
+                                    href={result.videoUrl}
+                                    target="_blank"
+                                    rel="noreferrer"
+                                    className="underline text-indigo-700"
+                                  >
+                                    Watch MP4
+                                  </a>
+                                )}
+                                {result.postUrl && (
+                                  <a
+                                    href={result.postUrl}
+                                    target="_blank"
+                                    rel="noreferrer"
+                                    className="underline text-emerald-800"
+                                  >
+                                    View Live Post &rarr;
+                                  </a>
+                                )}
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      </div>
+
+                      {/* Right: Actions */}
+                      <div className="flex items-center gap-2 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => handleLoadViralIntoEditor(item)}
+                          className="px-3 py-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-bold transition-colors cursor-pointer"
+                        >
+                          Edit in Studio
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleCreateReelFromPost(item)}
+                          disabled={isCreating}
+                          className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-gradient-to-r from-rose-600 to-pink-600 hover:opacity-95 text-white text-xs font-black shadow-sm transition-all disabled:opacity-60 cursor-pointer"
+                        >
+                          {isCreating ? (
+                            <>
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                              <span>Creating &amp; Publishing...</span>
+                            </>
+                          ) : (
+                            <>
+                              <Zap className="w-3.5 h-3.5" />
+                              <span>Create Reel</span>
+                            </>
+                          )}
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
           </div>
         )}
 
