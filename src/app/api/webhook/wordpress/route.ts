@@ -954,10 +954,11 @@ export async function POST(request: NextRequest) {
       lastAddFirstComment = addFirstComment;
       totalAssignedPages += targetPages.length;
 
-      // Resolve template strictly from the matching library (Reel Studio vs Image Generator)
+      // Resolve template per page strictly from matching library (Reel Studio vs Image Generator),
+      // honoring global settings Page->Template Mapping first, then rule mapping, then fallback.
       const templatePool = dispatchFormat === 'ai_reel' ? allReelTemplates : allSigTemplates;
       const fallbackPool = dispatchFormat === 'ai_reel' ? INITIAL_REEL_TEMPLATES : INITIAL_SIG_TEMPLATES;
-      let templateToUse =
+      const defaultTemplateFallback =
         templatePool.find((t) => t.id === selectedSigTemplateId) ||
         templatePool.find((t) => t.isDefault && t.templateImageUrl) ||
         templatePool.find((t) => t.templateImageUrl && t.templateImageUrl.includes('media_')) ||
@@ -966,19 +967,37 @@ export async function POST(request: NextRequest) {
         fallbackPool.find((t) => t.isDefault) ||
         fallbackPool[0];
 
-      // Only apply 4:5 fallback frame for ai_image or stale unsplash URLs; keep empty dark background intact for pure Reel layouts
-      if (
-        (dispatchFormat !== 'ai_reel' && !templateToUse.templateImageUrl) ||
-        (templateToUse.templateImageUrl && templateToUse.templateImageUrl.includes('unsplash.com'))
-      ) {
-        const defaultFrame = '/uploads/media_8c7a84d712a33674.png';
-        if (fs.existsSync(path.join(process.cwd(), 'public', 'uploads', 'media_8c7a84d712a33674.png'))) {
-          templateToUse = {
-            ...templateToUse,
-            templateImageUrl: defaultFrame,
-          };
+      const resolveTemplateForPage = (pg: SocialPage): SigTemplate => {
+        const globalMap =
+          dispatchFormat === 'ai_reel'
+            ? userSettings.pageReelTemplateMap
+            : userSettings.pageTemplateMap;
+        const candidateId =
+          globalMap?.[pg.id] ||
+          (pg.pageId ? globalMap?.[pg.pageId] : undefined) ||
+          matchingRule?.pageTemplateMap?.[pg.id] ||
+          (pg.pageId ? matchingRule?.pageTemplateMap?.[pg.pageId] : undefined) ||
+          selectedSigTemplateId;
+
+        let resolved =
+          (candidateId ? templatePool.find((t) => t.id === candidateId) : undefined) ||
+          defaultTemplateFallback;
+
+        // Only apply 4:5 fallback frame for ai_image or stale unsplash URLs; keep empty dark background intact for pure Reel layouts
+        if (
+          (dispatchFormat !== 'ai_reel' && !resolved.templateImageUrl) ||
+          (resolved.templateImageUrl && resolved.templateImageUrl.includes('unsplash.com'))
+        ) {
+          const defaultFrame = '/uploads/media_8c7a84d712a33674.png';
+          if (fs.existsSync(path.join(process.cwd(), 'public', 'uploads', 'media_8c7a84d712a33674.png'))) {
+            resolved = {
+              ...resolved,
+              templateImageUrl: defaultFrame,
+            };
+          }
         }
-      }
+        return resolved;
+      };
 
       const isMultiTitleActive = enableMultiTitles && totalTitlesProvided > 0;
       const effectiveCaptionStyle =
@@ -1240,7 +1259,9 @@ export async function POST(request: NextRequest) {
       let mediaToSend: string = '';
       let linkToSend: string = '';
 
+      const pageTemplate = resolveTemplateForPage(page);
       const titleKey = `${assignedTitle.trim().toLowerCase()}|${(assignedSubtitle || '').trim().toLowerCase()}|${assignedHighlight.trim().toLowerCase()}`;
+      const renderCacheKey = `${titleKey}::${pageTemplate.id}`;
 
       if (dispatchFormat === 'link_card') {
         postTypeToSend = 'link';
@@ -1257,13 +1278,9 @@ export async function POST(request: NextRequest) {
         postTypeToSend = 'video';
         linkToSend = effectiveLinkPlacement === 'first_comment' ? '' : permalink;
 
-        // Check if reel already generated for this title or single-title fallback
-        if (isSingleTitleMode && firstGeneratedReelUrl) {
-          mediaToSend = firstGeneratedReelUrl;
-        } else if (generatedReelsByTitle.has(titleKey)) {
-          mediaToSend = generatedReelsByTitle.get(titleKey)!;
-        } else if (isFallbackDefaultImage && firstGeneratedReelUrl) {
-          mediaToSend = firstGeneratedReelUrl;
+        // Reuse reel ONLY when both (title + mapped template) match cleanly
+        if (generatedReelsByTitle.has(renderCacheKey)) {
+          mediaToSend = generatedReelsByTitle.get(renderCacheKey)!;
         } else {
           try {
             const [cardBase64, frameLayerBase64] = await Promise.all([
@@ -1272,7 +1289,7 @@ export async function POST(request: NextRequest) {
                 subtitle: assignedSubtitle,
                 highlightPhrase: assignedHighlight || undefined,
                 featuredImageUrl: imageUrl || undefined,
-                template: templateToUse,
+                template: pageTemplate,
                 category: categories[0] || 'News',
                 siteName: payload.site_name || incomingSiteUrl || '',
               }),
@@ -1282,7 +1299,7 @@ export async function POST(request: NextRequest) {
                     subtitle: assignedSubtitle,
                     highlightPhrase: assignedHighlight || undefined,
                     featuredImageUrl: imageUrl || undefined,
-                    template: templateToUse,
+                    template: pageTemplate,
                     category: categories[0] || 'News',
                     siteName: payload.site_name || incomingSiteUrl || '',
                   }).catch(() => undefined)
@@ -1292,18 +1309,18 @@ export async function POST(request: NextRequest) {
             if (!firstGeneratedCardUrl) {
               firstGeneratedCardUrl = staticCardUrl;
             }
-            generatedCardsByTitle.set(titleKey, staticCardUrl);
+            generatedCardsByTitle.set(renderCacheKey, staticCardUrl);
 
-            const vConfig = templateToUse.videoConfig;
+            const vConfig = pageTemplate.videoConfig;
             const reelRes = await generateServerVideoReel({
               imageBase64: cardBase64,
               featuredImageUrl: imageUrl || undefined,
               frameOverlayBase64: frameLayerBase64,
-              layerMode: templateToUse.layerMode || 'overlay',
-              backgroundColor: templateToUse.backgroundColor || '#0B0F19',
-              featuredImageBox: templateToUse.featuredImageBox,
-              canvasWidth: templateToUse.canvasWidth || 1080,
-              canvasHeight: templateToUse.canvasHeight || 1920,
+              layerMode: pageTemplate.layerMode || 'overlay',
+              backgroundColor: pageTemplate.backgroundColor || '#0B0F19',
+              featuredImageBox: pageTemplate.featuredImageBox,
+              canvasWidth: pageTemplate.canvasWidth || 1080,
+              canvasHeight: pageTemplate.canvasHeight || 1920,
               durationSeconds: vConfig?.durationSeconds || 15,
               effect: vConfig?.effect || 'subtle_float',
               effects: vConfig?.effects || (vConfig?.effect ? [vConfig.effect] : ['subtle_float']),
@@ -1318,12 +1335,12 @@ export async function POST(request: NextRequest) {
             if (!firstGeneratedReelUrl) {
               firstGeneratedReelUrl = reelRes.videoUrl;
             }
-            generatedReelsByTitle.set(titleKey, reelRes.videoUrl);
-            console.log(`[WP Webhook] Video Reel generated for Page ${page.name}: ${reelRes.videoUrl}`);
+            generatedReelsByTitle.set(renderCacheKey, reelRes.videoUrl);
+            console.log(`[WP Webhook] Video Reel generated for Page ${page.name} using template "${pageTemplate.name}": ${reelRes.videoUrl}`);
           } catch (reelErr) {
             console.error('[WP Webhook] Reel generation error, fallback to card image:', reelErr);
             postTypeToSend = 'image';
-            mediaToSend = firstGeneratedCardUrl || imageUrl;
+            mediaToSend = generatedCardsByTitle.get(renderCacheKey) || firstGeneratedCardUrl || imageUrl;
           }
         }
       } else {
@@ -1331,13 +1348,9 @@ export async function POST(request: NextRequest) {
         postTypeToSend = 'image';
         linkToSend = effectiveLinkPlacement === 'first_comment' ? '' : permalink;
 
-        // Check if card already generated for this title or single-title fallback
-        if (isSingleTitleMode && firstGeneratedCardUrl) {
-          mediaToSend = firstGeneratedCardUrl;
-        } else if (generatedCardsByTitle.has(titleKey)) {
-          mediaToSend = generatedCardsByTitle.get(titleKey)!;
-        } else if (isFallbackDefaultImage && firstGeneratedCardUrl) {
-          mediaToSend = firstGeneratedCardUrl;
+        // Reuse card ONLY when both (title + mapped template) match cleanly
+        if (generatedCardsByTitle.has(renderCacheKey)) {
+          mediaToSend = generatedCardsByTitle.get(renderCacheKey)!;
         } else {
           try {
             const cardBase64 = await generateServerCardImage({
@@ -1345,7 +1358,7 @@ export async function POST(request: NextRequest) {
               subtitle: assignedSubtitle,
               highlightPhrase: assignedHighlight || undefined,
               featuredImageUrl: imageUrl || undefined,
-              template: templateToUse,
+              template: pageTemplate,
               category: categories[0] || 'News',
               siteName: payload.site_name || incomingSiteUrl || '',
             });
@@ -1354,7 +1367,8 @@ export async function POST(request: NextRequest) {
             if (!firstGeneratedCardUrl) {
               firstGeneratedCardUrl = staticCardUrl;
             }
-            generatedCardsByTitle.set(titleKey, staticCardUrl);
+            generatedCardsByTitle.set(renderCacheKey, staticCardUrl);
+            console.log(`[WP Webhook] Card generated for Page "${page.name}" using template "${pageTemplate.name}"`);
           } catch (cardErr) {
             console.error('[WP Webhook] Server Card generation error with template:', cardErr);
             // High-reliability fallback: try generating with safe layout so Facebook NEVER gets just a bare photo
@@ -1394,7 +1408,7 @@ export async function POST(request: NextRequest) {
               if (!firstGeneratedCardUrl) {
                 firstGeneratedCardUrl = staticFallback;
               }
-              generatedCardsByTitle.set(titleKey, staticFallback);
+              generatedCardsByTitle.set(renderCacheKey, staticFallback);
             } catch (retryErr) {
               console.error('[WP Webhook] Secondary card fallback also failed, using raw imageUrl:', retryErr);
               mediaToSend = imageUrl;
@@ -1420,7 +1434,7 @@ export async function POST(request: NextRequest) {
           thumbnailUrl: mediaToSend || imageUrl || undefined,
           featuredImageUrl: imageUrl || undefined,
           isAiGenerated: dispatchFormat === 'ai_image' || dispatchFormat === 'ai_reel',
-          sigTemplateId: selectedSigTemplateId || templateToUse?.id,
+          sigTemplateId: pageTemplate.id,
           linkUrl: linkToSend || undefined,
           commentText: commentText || undefined,
           pageIds: [page.id], // Strictly isolated to this page!
@@ -1493,7 +1507,7 @@ export async function POST(request: NextRequest) {
           thumbnailUrl: mediaToSend || imageUrl || undefined,
           featuredImageUrl: imageUrl || undefined,
           isAiGenerated: dispatchFormat === 'ai_image' || dispatchFormat === 'ai_reel',
-          sigTemplateId: selectedSigTemplateId || templateToUse?.id,
+          sigTemplateId: pageTemplate.id,
           linkUrl: linkToSend || undefined,
           commentText: commentText || undefined,
           pageIds: [page.id], // Strictly isolated to this page!
@@ -1557,7 +1571,7 @@ export async function POST(request: NextRequest) {
           thumbnailUrl: mediaToSend || imageUrl || undefined,
           featuredImageUrl: imageUrl || undefined,
           isAiGenerated: dispatchFormat === 'ai_image' || dispatchFormat === 'ai_reel',
-          sigTemplateId: selectedSigTemplateId || templateToUse?.id,
+          sigTemplateId: pageTemplate.id,
           linkUrl: linkToSend || undefined,
           commentText: commentText || undefined,
           pageIds: [page.id], // Strictly isolated to this page!
@@ -1637,7 +1651,7 @@ export async function POST(request: NextRequest) {
           thumbnailUrl: mediaToSend || imageUrl || undefined,
           featuredImageUrl: imageUrl || undefined,
           isAiGenerated: dispatchFormat === 'ai_image' || dispatchFormat === 'ai_reel',
-          sigTemplateId: selectedSigTemplateId || templateToUse?.id,
+          sigTemplateId: pageTemplate.id,
           linkUrl: linkToSend || undefined,
           commentText: commentText || undefined,
           pageIds: [page.id], // Strictly isolated to this page!
@@ -1690,7 +1704,7 @@ export async function POST(request: NextRequest) {
           thumbnailUrl: mediaToSend || imageUrl || undefined,
           featuredImageUrl: imageUrl || undefined,
           isAiGenerated: dispatchFormat === 'ai_image' || dispatchFormat === 'ai_reel',
-          sigTemplateId: selectedSigTemplateId || templateToUse?.id,
+          sigTemplateId: pageTemplate.id,
           linkUrl: linkToSend || undefined,
           commentText: commentText || undefined,
           pageIds: [page.id],

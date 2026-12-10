@@ -132,19 +132,33 @@ export async function POST(request: NextRequest) {
     const aiConfig = await resolveUserAiConfig(body.email || body.userEmail, request);
     const useAi = Boolean(aiConfig.apiKey) && body.aiEnabled !== false;
     let defaultSigTemplate: SigTemplate = INITIAL_SIG_TEMPLATES[0];
+    let availableSigTemplates: SigTemplate[] = [...INITIAL_SIG_TEMPLATES];
+    let pageTemplateMap: Record<string, string> =
+      body.pageTemplateMap && typeof body.pageTemplateMap === 'object' ? body.pageTemplateMap : {};
+
     if (body.autoGenerateImage && aiConfig.email) {
       const pool = getDbPool();
       if (pool) {
         try {
           const [tRows] = await pool.query<any[]>(
-            'SELECT sig_templates FROM app_user_data WHERE email = ? LIMIT 1',
+            'SELECT sig_templates, settings FROM app_user_data WHERE email = ? LIMIT 1',
             [aiConfig.email]
           );
+          if (tRows?.[0]?.settings) {
+            const parsedSettings =
+              typeof tRows[0].settings === 'string'
+                ? JSON.parse(tRows[0].settings)
+                : tRows[0].settings;
+            if (parsedSettings?.pageTemplateMap && typeof parsedSettings.pageTemplateMap === 'object') {
+              pageTemplateMap = { ...pageTemplateMap, ...parsedSettings.pageTemplateMap };
+            }
+          }
           if (tRows?.[0]?.sig_templates) {
             const tmpls = typeof tRows[0].sig_templates === 'string'
               ? JSON.parse(tRows[0].sig_templates)
               : tRows[0].sig_templates;
             if (Array.isArray(tmpls) && tmpls.length > 0) {
+              availableSigTemplates = tmpls;
               defaultSigTemplate =
                 tmpls.find((t: SigTemplate) => t.id === body.sigTemplateId) ||
                 tmpls.find((t: SigTemplate) => t.isDefault && t.templateImageUrl) ||
@@ -224,13 +238,20 @@ export async function POST(request: NextRequest) {
               : caption;
 
             let targetMediaUrl = baseMediaUrl;
+            const mappedTplId =
+              pageTemplateMap[target.id] ||
+              (target.pageId ? pageTemplateMap[target.pageId] : undefined);
+            const targetTemplate =
+              (mappedTplId
+                ? availableSigTemplates.find((t: SigTemplate) => t.id === mappedTplId)
+                : undefined) || defaultSigTemplate;
             if (body.autoGenerateImage && !generatedMediaMap[item.id] && !generatedMediaMap[item.link]) {
               try {
                 const cardB64 = await generateServerCardImage({
                   headline: perTargetTitle,
                   highlightPhrase: v?.highlightPhrase || undefined,
                   featuredImageUrl: item.imageUrl || undefined,
-                  template: defaultSigTemplate,
+                  template: targetTemplate,
                   category: feed.title || 'News',
                 });
                 targetMediaUrl = offloadBase64Media(cardB64) || cardB64;

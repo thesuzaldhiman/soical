@@ -416,6 +416,7 @@ export interface AutomationFeed {
   itemsProcessed: number;
   autoGenerateImage: boolean;
   sigTemplateId?: string;
+  pageTemplateMap?: Record<string, string>; // Per-page template overrides (pageId -> templateId)
   linkInComment?: boolean; // Put link in 1st comment to boost Facebook reach
   customCaption?: string;
   captionStyle?: AutomationCaptionStyle;
@@ -499,6 +500,8 @@ export interface AppSettings {
   sensitiveWords: string[];
   cronSecretKey: string;
   webhookSecret: string;
+  pageTemplateMap?: Record<string, string>; // Global Page ID -> Image Card Template ID mapping
+  pageReelTemplateMap?: Record<string, string>; // Global Page ID -> Reel Studio Template ID mapping
 }
 
 // ── YouTube Channel to Social Auto-Repurposer ──

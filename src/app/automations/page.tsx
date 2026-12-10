@@ -35,6 +35,10 @@ import {
   FileText,
   Edit3,
   Clock,
+  ChevronDown,
+  ChevronUp,
+  Film,
+  Image as ImageIcon,
 } from 'lucide-react';
 
 interface FeedPreviewItem {
@@ -81,6 +85,7 @@ function AutomationsContent() {
     pages,
     accounts,
     settings,
+    updateSettings,
     sigTemplates,
     reelTemplates,
     toggleAutomation,
@@ -196,6 +201,119 @@ function AutomationsContent() {
   );
   const [scrapeFullArticle, setScrapeFullArticle] = useState(true);
   const [scrapeMissingImages, setScrapeMissingImages] = useState(true);
+
+  // Page -> Template Mapping Section State
+  const [mappingTab, setMappingTab] = useState<'ai_image' | 'ai_reel'>('ai_image');
+  const [isMappingExpanded, setIsMappingExpanded] = useState(true);
+  const [mappingSavingStatus, setMappingSavingStatus] = useState<'idle' | 'saving' | 'saved' | 'error'>('idle');
+  const [bulkTemplateId, setBulkTemplateId] = useState<string>('');
+
+  const availableImageTemplates = React.useMemo(() => {
+    const imgOnly = sigTemplates.filter((t) => t.templateType !== 'reel');
+    return imgOnly.length > 0 ? imgOnly : sigTemplates;
+  }, [sigTemplates]);
+
+  const resolveMappedTemplateForPage = React.useCallback(
+    (
+      page: { id: string; pageId?: string },
+      format: string,
+      rule?: { pageTemplateMap?: Record<string, string>; sigTemplateId?: string }
+    ) => {
+      const isReel =
+        format === 'ai_reel' ||
+        (!!rule?.sigTemplateId &&
+          (reelTemplates.some((r) => r.id === rule.sigTemplateId) ||
+            String(rule.sigTemplateId).startsWith('tmpl_reel')));
+      const pool = isReel ? reelTemplates : availableImageTemplates;
+      const globalMap = isReel ? settings?.pageReelTemplateMap : settings?.pageTemplateMap;
+
+      const globalMappedId =
+        globalMap?.[page.id] || (page.pageId ? globalMap?.[page.pageId] : undefined);
+      const ruleMappedId =
+        rule?.pageTemplateMap?.[page.id] ||
+        (page.pageId ? rule?.pageTemplateMap?.[page.pageId] : undefined);
+      const candidateId = globalMappedId || ruleMappedId || rule?.sigTemplateId;
+
+      const matched =
+        (candidateId ? pool.find((t) => t.id === candidateId) : undefined) ||
+        pool.find((t) => t.isDefault && t.templateImageUrl) ||
+        pool.find((t) => t.isDefault) ||
+        pool[0];
+
+      return {
+        template: matched,
+        isExplicitlyMapped: Boolean(
+          globalMappedId && pool.some((t) => t.id === globalMappedId)
+        ),
+        isReel,
+      };
+    },
+    [availableImageTemplates, reelTemplates, settings?.pageTemplateMap, settings?.pageReelTemplateMap]
+  );
+
+  const handleUpdatePageTemplateMapping = async (
+    pageId: string,
+    templateId: string,
+    mode: 'ai_image' | 'ai_reel'
+  ) => {
+    setMappingSavingStatus('saving');
+    const isReel = mode === 'ai_reel';
+    const currentMap = {
+      ...((isReel ? settings?.pageReelTemplateMap : settings?.pageTemplateMap) || {}),
+    };
+    if (!templateId) {
+      delete currentMap[pageId];
+    } else {
+      currentMap[pageId] = templateId;
+    }
+    const res = await updateSettings(
+      isReel ? { pageReelTemplateMap: currentMap } : { pageTemplateMap: currentMap }
+    );
+    if (res.success) {
+      setMappingSavingStatus('saved');
+      setTimeout(() => setMappingSavingStatus('idle'), 2200);
+    } else {
+      setMappingSavingStatus('error');
+    }
+  };
+
+  const handleBulkApplyPageTemplate = async (
+    templateId: string,
+    mode: 'ai_image' | 'ai_reel'
+  ) => {
+    setMappingSavingStatus('saving');
+    const isReel = mode === 'ai_reel';
+    const targetList = pages.filter((p) => p.platform !== 'wordpress');
+    const nextMap: Record<string, string> = {};
+    if (templateId && templateId !== '__clear__') {
+      targetList.forEach((p) => {
+        nextMap[p.id] = templateId;
+      });
+    }
+    const res = await updateSettings(
+      isReel ? { pageReelTemplateMap: nextMap } : { pageTemplateMap: nextMap }
+    );
+    if (res.success) {
+      setMappingSavingStatus('saved');
+      setTimeout(() => setMappingSavingStatus('idle'), 2200);
+    } else {
+      setMappingSavingStatus('error');
+    }
+  };
+
+  const handleJumpToMappingSection = (mode: 'ai_image' | 'ai_reel') => {
+    setMappingTab(mode);
+    setIsMappingExpanded(true);
+    setModalOpen(false);
+    if (typeof document !== 'undefined') {
+      setTimeout(() => {
+        document.getElementById('page-template-mapping')?.scrollIntoView({
+          behavior: 'smooth',
+          block: 'start',
+        });
+      }, 120);
+    }
+  };
 
   // Preview & Live Test State in Modal
   const [isPreviewLoading, setIsPreviewLoading] = useState(false);
@@ -363,11 +481,31 @@ function AutomationsContent() {
       const finalName = feedName.trim() || `${siteDisplayName} [${catLabel}] ➔ Facebook`;
 
       const isAiVisual = dispatchFormat === 'ai_image' || dispatchFormat === 'ai_reel';
-      const imageOnlyTemplates = sigTemplates.filter((t) => t.templateType !== 'reel');
-      const poolForRule = dispatchFormat === 'ai_reel' ? reelTemplates : (imageOnlyTemplates.length > 0 ? imageOnlyTemplates : sigTemplates);
-      const effectiveTemplateId = poolForRule.some((t) => t.id === selectedSigTemplateId)
-        ? selectedSigTemplateId
-        : (poolForRule[0]?.id || selectedSigTemplateId);
+      const activeGlobalMap =
+        dispatchFormat === 'ai_reel' ? settings?.pageReelTemplateMap : settings?.pageTemplateMap;
+      const rulePageTemplateMap: Record<string, string> = {};
+      if (isAiVisual) {
+        const targetIdsForMap =
+          selectedPageIds.length > 0 ? selectedPageIds : socialPages.map((p) => p.id);
+        targetIdsForMap.forEach((pid) => {
+          const pageObj = pages.find((p) => p.id === pid);
+          if (pageObj) {
+            const resolved = resolveMappedTemplateForPage(pageObj, dispatchFormat);
+            if (resolved.template?.id) {
+              rulePageTemplateMap[pid] = resolved.template.id;
+            }
+          }
+        });
+      }
+      const firstMappedId =
+        (selectedPageIds[0] ? rulePageTemplateMap[selectedPageIds[0]] : undefined) ||
+        Object.values(rulePageTemplateMap)[0];
+      const poolForRule = dispatchFormat === 'ai_reel' ? reelTemplates : availableImageTemplates;
+      const effectiveTemplateId =
+        firstMappedId ||
+        (poolForRule.some((t) => t.id === selectedSigTemplateId)
+          ? selectedSigTemplateId
+          : poolForRule[0]?.id || selectedSigTemplateId);
 
       if (editingAutomationId) {
         updateAutomation(editingAutomationId, {
@@ -386,6 +524,9 @@ function AutomationsContent() {
           intervalMinutes: 0,
           autoGenerateImage: isAiVisual,
           sigTemplateId: isAiVisual ? effectiveTemplateId : undefined,
+          pageTemplateMap: isAiVisual && Object.keys(rulePageTemplateMap).length > 0
+            ? rulePageTemplateMap
+            : activeGlobalMap,
           linkInComment,
           postStatus,
           publishingMode: postStatus,
@@ -415,6 +556,9 @@ function AutomationsContent() {
           intervalMinutes: 0,
           autoGenerateImage: isAiVisual,
           sigTemplateId: isAiVisual ? effectiveTemplateId : undefined,
+          pageTemplateMap: isAiVisual && Object.keys(rulePageTemplateMap).length > 0
+            ? rulePageTemplateMap
+            : activeGlobalMap,
           linkInComment,
           postStatus,
           publishingMode: postStatus,
@@ -439,6 +583,8 @@ function AutomationsContent() {
 
     if (!feedName.trim() || !feedUrl.trim()) return;
 
+    const rssMap = autoGenerateImage ? settings?.pageTemplateMap : undefined;
+
     if (editingAutomationId) {
       updateAutomation(editingAutomationId, {
         name: feedName.trim(),
@@ -449,6 +595,7 @@ function AutomationsContent() {
         intervalMinutes: Number(intervalMinutes) || 15,
         autoGenerateImage,
         sigTemplateId: selectedSigTemplateId,
+        pageTemplateMap: rssMap,
         aiEnabled,
         aiPerPageUniqueImages,
         aiPromptOverride: aiPromptOverride.trim() || undefined,
@@ -474,6 +621,7 @@ function AutomationsContent() {
         intervalMinutes: Number(intervalMinutes) || 15,
         autoGenerateImage,
         sigTemplateId: selectedSigTemplateId,
+        pageTemplateMap: rssMap,
         aiEnabled,
         aiPerPageUniqueImages,
         aiPromptOverride: aiPromptOverride.trim() || undefined,
@@ -642,6 +790,10 @@ function AutomationsContent() {
           scrapeFullArticle: true,
           autoGenerateImage: shouldGenerateImages,
           sigTemplateId: auto.sigTemplateId,
+          pageTemplateMap: {
+            ...(auto.pageTemplateMap || {}),
+            ...(settings?.pageTemplateMap || {}),
+          },
           aiEnabled: auto.aiEnabled !== false,
           aiPromptOverride: auto.aiPromptOverride,
           generatedMediaMap,
@@ -858,6 +1010,279 @@ function AutomationsContent() {
           </button>
         </div>
       </div>
+
+      {/* ── DEDICATED PAGE -> TEMPLATE MAPPING SECTION ── */}
+      {(() => {
+        const isReelTab = mappingTab === 'ai_reel';
+        const activePool = isReelTab ? reelTemplates : availableImageTemplates;
+        const activeMap = (isReelTab ? settings?.pageReelTemplateMap : settings?.pageTemplateMap) || {};
+        const mappedCount = socialPages.filter(
+          (pg) => Boolean(activeMap[pg.id] && activePool.some((t) => t.id === activeMap[pg.id]))
+        ).length;
+        const fallbackDefault =
+          activePool.find((t) => t.isDefault && t.templateImageUrl) ||
+          activePool.find((t) => t.isDefault) ||
+          activePool[0];
+
+        return (
+          <div
+            id="page-template-mapping"
+            className="bg-white rounded-2xl border border-indigo-100/90 shadow-[0_6px_24px_-4px_rgba(37,99,235,0.06)] overflow-hidden"
+          >
+            {/* Header Bar */}
+            <div className="px-5 py-4 bg-gradient-to-r from-indigo-50/70 via-white to-amber-50/40 border-b border-[#EEF1F6] flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+              <div className="flex items-start sm:items-center gap-3">
+                <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-indigo-600 to-blue-600 text-white flex items-center justify-center shadow-xs shrink-0">
+                  <Palette className="w-5 h-5" />
+                </div>
+                <div>
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <h3 className="font-black text-sm text-slate-900">
+                      Page → Template Mapping
+                    </h3>
+                    <span className="px-2 py-0.5 rounded-full bg-indigo-100 text-indigo-800 text-[10px] font-extrabold border border-indigo-200">
+                      {mappedCount}/{socialPages.length} Mapped
+                    </span>
+                    {mappingSavingStatus === 'saving' && (
+                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-50 text-amber-700 text-[10px] font-bold border border-amber-200">
+                        <RefreshCw className="w-2.5 h-2.5 animate-spin" />
+                        <span>Saving...</span>
+                      </span>
+                    )}
+                    {mappingSavingStatus === 'saved' && (
+                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 text-[10px] font-bold border border-emerald-200">
+                        <CheckCircle2 className="w-2.5 h-2.5" />
+                        <span>Saved to Server</span>
+                      </span>
+                    )}
+                    {mappingSavingStatus === 'error' && (
+                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-rose-50 text-rose-700 text-[10px] font-bold border border-rose-200">
+                        <AlertCircle className="w-2.5 h-2.5" />
+                        <span>Save failed</span>
+                      </span>
+                    )}
+                  </div>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    Har Facebook / Instagram / YouTube page ka apna template ek baar yahan map kar dein — rule me multiple pages select karne par har page apna mapped template automatically pick karega.
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-2 flex-wrap shrink-0">
+                {/* Mode Switcher */}
+                <div className="inline-flex items-center p-0.5 rounded-xl bg-slate-100/90 border border-slate-200 text-[11px] font-bold">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMappingTab('ai_image');
+                      setBulkTemplateId('');
+                    }}
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg transition-all cursor-pointer ${
+                      !isReelTab
+                        ? 'bg-white text-slate-900 shadow-xs'
+                        : 'text-slate-500 hover:text-slate-800'
+                    }`}
+                  >
+                    <ImageIcon className="w-3.5 h-3.5 text-amber-600" />
+                    <span>Image Cards ({availableImageTemplates.length})</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMappingTab('ai_reel');
+                      setBulkTemplateId('');
+                    }}
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg transition-all cursor-pointer ${
+                      isReelTab
+                        ? 'bg-white text-slate-900 shadow-xs'
+                        : 'text-slate-500 hover:text-slate-800'
+                    }`}
+                  >
+                    <Film className="w-3.5 h-3.5 text-rose-600" />
+                    <span>Reel Studio ({reelTemplates.length})</span>
+                  </button>
+                </div>
+
+                <Link
+                  href={isReelTab ? '/reel-studio' : '/image-generator'}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-[11px] font-bold text-slate-700 transition-colors"
+                >
+                  <span>Manage Templates</span>
+                  <ExternalLink className="w-3 h-3" />
+                </Link>
+
+                <button
+                  type="button"
+                  onClick={() => setIsMappingExpanded((prev) => !prev)}
+                  className="p-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-600 cursor-pointer"
+                  title={isMappingExpanded ? 'Collapse section' : 'Expand section'}
+                >
+                  {isMappingExpanded ? (
+                    <ChevronUp className="w-4 h-4" />
+                  ) : (
+                    <ChevronDown className="w-4 h-4" />
+                  )}
+                </button>
+              </div>
+            </div>
+
+            {isMappingExpanded && (
+              <div className="p-5 space-y-4">
+                {socialPages.length === 0 ? (
+                  <div className="p-6 rounded-xl bg-[#F8F9FD] border border-dashed border-slate-200 text-center space-y-2">
+                    <p className="text-xs font-bold text-slate-700">
+                      Abhi koi social page connected nahi hai
+                    </p>
+                    <p className="text-[11px] text-slate-500">
+                      Pehle <Link href="/accounts" className="text-blue-600 font-bold hover:underline">Accounts</Link> me apne Facebook, Instagram ya YouTube pages connect karein, fir yahan har page ki template map kar sakte hain.
+                    </p>
+                  </div>
+                ) : (
+                  <>
+                    {/* Bulk Quick Actions Bar */}
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 px-3.5 py-2.5 rounded-xl bg-[#F8F9FD] border border-[#EEF1F6]">
+                      <span className="text-[11px] font-bold text-slate-600">
+                        ⚡ Quick Bulk Action ({isReelTab ? 'Reel Studio' : 'Image Generator'}):
+                      </span>
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <select
+                          value={bulkTemplateId}
+                          onChange={(e) => setBulkTemplateId(e.target.value)}
+                          className="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-[11px] font-semibold text-slate-800 focus:outline-none focus:border-indigo-400"
+                        >
+                          <option value="">Choose template to apply to all...</option>
+                          {activePool.map((t) => (
+                            <option key={t.id} value={t.id}>
+                              {isReelTab ? '🎬 ' : '🖼️ '}
+                              {t.name} ({t.canvasWidth}×{t.canvasHeight})
+                            </option>
+                          ))}
+                        </select>
+                        <button
+                          type="button"
+                          disabled={!bulkTemplateId || mappingSavingStatus === 'saving'}
+                          onClick={() => handleBulkApplyPageTemplate(bulkTemplateId, mappingTab)}
+                          className="px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-black disabled:opacity-40 text-white text-[11px] font-bold transition-colors cursor-pointer"
+                        >
+                          Apply to All
+                        </button>
+                        {mappedCount > 0 && (
+                          <button
+                            type="button"
+                            disabled={mappingSavingStatus === 'saving'}
+                            onClick={() => {
+                              setBulkTemplateId('');
+                              handleBulkApplyPageTemplate('__clear__', mappingTab);
+                            }}
+                            className="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-rose-50 hover:border-rose-200 hover:text-rose-700 text-slate-600 text-[11px] font-bold transition-colors cursor-pointer"
+                          >
+                            Reset All
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    {/* Pages Mapping Grid */}
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                      {socialPages.map((pg) => {
+                        const rawSelectedId = activeMap[pg.id] || '';
+                        const resolved = resolveMappedTemplateForPage(pg, mappingTab);
+                        const tpl = resolved.template;
+                        const accentBg = tpl?.backgroundColor || '#0B0F19';
+                        const accentHighlight = tpl?.titleBox?.highlightColor || '#FBBF24';
+
+                        return (
+                          <div
+                            key={pg.id}
+                            className={`p-3.5 rounded-xl border transition-all flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
+                              resolved.isExplicitlyMapped
+                                ? 'bg-indigo-50/25 border-indigo-200/90 shadow-2xs'
+                                : 'bg-white border-[#EEF1F6] hover:border-slate-300'
+                            }`}
+                          >
+                            {/* Page Identity */}
+                            <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                              <div className="relative shrink-0">
+                                <SocialIcon platform={pg.platform} size={22} />
+                              </div>
+                              <div className="min-w-0 flex-1">
+                                <div className="flex items-center gap-1.5">
+                                  <span className="font-bold text-xs text-slate-900 truncate">
+                                    {pg.name}
+                                  </span>
+                                  {resolved.isExplicitlyMapped ? (
+                                    <span className="shrink-0 w-1.5 h-1.5 rounded-full bg-emerald-500" title="Custom mapped" />
+                                  ) : (
+                                    <span className="shrink-0 text-[9px] font-bold px-1.5 py-0.2 rounded bg-slate-100 text-slate-500">
+                                      Auto
+                                    </span>
+                                  )}
+                                </div>
+                                <div className="text-[10px] text-slate-400 flex items-center gap-1.5 truncate mt-0.5">
+                                  <span className="capitalize font-medium">{pg.platform}</span>
+                                  {pg.metaAppName && (
+                                    <>
+                                      <span>•</span>
+                                      <span className="truncate">{pg.metaAppName}</span>
+                                    </>
+                                  )}
+                                  {tpl && (
+                                    <>
+                                      <span>•</span>
+                                      <span className="font-mono text-slate-500">
+                                        {tpl.canvasWidth}×{tpl.canvasHeight}
+                                      </span>
+                                    </>
+                                  )}
+                                </div>
+                              </div>
+                            </div>
+
+                            {/* Template Selector + Swatch */}
+                            <div className="flex items-center gap-2 shrink-0 sm:w-56">
+                              <div
+                                className="w-6 h-6 rounded-lg border border-slate-200 shrink-0 flex items-center justify-center shadow-2xs overflow-hidden"
+                                style={{ backgroundColor: accentBg }}
+                                title={tpl ? `Active: ${tpl.name}` : 'Default template'}
+                              >
+                                <span
+                                  className="w-2.5 h-2.5 rounded-full"
+                                  style={{ backgroundColor: accentHighlight }}
+                                />
+                              </div>
+                              <select
+                                value={activePool.some((t) => t.id === rawSelectedId) ? rawSelectedId : ''}
+                                onChange={(e) =>
+                                  handleUpdatePageTemplateMapping(pg.id, e.target.value, mappingTab)
+                                }
+                                className={`w-full px-2.5 py-1.5 rounded-lg border text-xs font-semibold focus:outline-none transition-colors cursor-pointer ${
+                                  resolved.isExplicitlyMapped
+                                    ? 'border-indigo-300 bg-white text-indigo-950 focus:border-indigo-500'
+                                    : 'border-slate-200 bg-[#F8F9FD] text-slate-700 focus:border-slate-400'
+                                }`}
+                              >
+                                <option value="">
+                                  Default ({fallbackDefault?.name || 'System Default'})
+                                </option>
+                                {activePool.map((t) => (
+                                  <option key={t.id} value={t.id}>
+                                    {isReelTab ? '🎬 ' : '🖼️ '}
+                                    {t.name} ({t.canvasWidth}×{t.canvasHeight})
+                                  </option>
+                                ))}
+                              </select>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </>
+                )}
+              </div>
+            )}
+          </div>
+        );
+      })()}
 
       {/* Active Automations Grid */}
       <div className="space-y-3">
@@ -1149,13 +1574,61 @@ function AutomationsContent() {
                         )}
                       </div>
 
-                      {/* Template Card Info if active */}
-                      {auto.autoGenerateImage && matchedTemplate && (
-                        <div className="pt-1.5 border-t border-[#EEF1F6] flex items-center justify-between text-[10px] text-slate-500">
-                          <span className="text-slate-400 font-medium">Card Template:</span>
-                          <span className="font-bold text-slate-700 truncate max-w-[200px]">
-                            🎨 {matchedTemplate.name}
-                          </span>
+                      {/* Page -> Template Mapping Info if active */}
+                      {auto.autoGenerateImage && (
+                        <div className="pt-1.5 border-t border-[#EEF1F6] space-y-1.5">
+                          <div className="flex items-center justify-between text-[10px]">
+                            <span className="text-slate-400 font-medium">
+                              {isReelCardRule ? 'Page Reel Templates:' : 'Page Card Templates:'}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                handleJumpToMappingSection(isReelCardRule ? 'ai_reel' : 'ai_image')
+                              }
+                              className="text-indigo-600 hover:underline font-bold cursor-pointer"
+                            >
+                              Edit Mapping
+                            </button>
+                          </div>
+                          {targetPagesForCard.length > 0 ? (
+                            <div className="flex flex-wrap gap-1">
+                              {targetPagesForCard.slice(0, 4).map((tp) => {
+                                const resolved = resolveMappedTemplateForPage(
+                                  tp,
+                                  isReelCardRule ? 'ai_reel' : 'ai_image',
+                                  auto
+                                );
+                                return (
+                                  <span
+                                    key={tp.id}
+                                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-white border border-indigo-100 text-[10px] font-semibold text-slate-700"
+                                    title={`${tp.name} → ${resolved.template?.name || 'Default'}`}
+                                  >
+                                    <span className="truncate max-w-[75px] font-bold text-slate-900">
+                                      {tp.name}
+                                    </span>
+                                    <span className="text-slate-400">→</span>
+                                    <span className="truncate max-w-[90px] text-indigo-700 font-bold">
+                                      {isReelCardRule ? '🎬 ' : '🎨 '}
+                                      {resolved.template?.name || 'Default'}
+                                    </span>
+                                  </span>
+                                );
+                              })}
+                              {targetPagesForCard.length > 4 && (
+                                <span className="text-[10px] text-slate-400 font-bold self-center">
+                                  +{targetPagesForCard.length - 4} more
+                                </span>
+                              )}
+                            </div>
+                          ) : (
+                            matchedTemplate && (
+                              <span className="font-bold text-[10px] text-slate-700 truncate block">
+                                🎨 {matchedTemplate.name}
+                              </span>
+                            )
+                          )}
                         </div>
                       )}
 
@@ -1440,6 +1913,10 @@ function AutomationsContent() {
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 max-h-44 overflow-y-auto pr-1">
                       {socialPages.map((p) => {
                         const isSelected = selectedPageIds.includes(p.id);
+                        const pageTpl = resolveMappedTemplateForPage(
+                          p,
+                          dispatchFormat === 'ai_reel' ? 'ai_reel' : 'ai_image'
+                        );
                         return (
                           <div
                             key={p.id}
@@ -1451,7 +1928,7 @@ function AutomationsContent() {
                             }`}
                           >
                             <div
-                              className={`w-4 h-4 rounded flex items-center justify-center border text-[10px] ${
+                              className={`w-4 h-4 rounded flex items-center justify-center border text-[10px] shrink-0 ${
                                 isSelected ? 'bg-blue-600 border-blue-600 text-white font-bold' : 'border-slate-300'
                               }`}
                             >
@@ -1459,6 +1936,19 @@ function AutomationsContent() {
                             </div>
                             <SocialIcon platform={p.platform} size={15} />
                             <div className="truncate text-xs flex-1">{p.name}</div>
+                            {(dispatchFormat === 'ai_image' || dispatchFormat === 'ai_reel') && pageTpl.template && (
+                              <span
+                                className={`text-[9px] font-bold px-1.5 py-0.5 rounded-md border shrink-0 max-w-[95px] truncate ${
+                                  pageTpl.isExplicitlyMapped
+                                    ? 'bg-indigo-50 text-indigo-700 border-indigo-200'
+                                    : 'bg-slate-100 text-slate-500 border-slate-200'
+                                }`}
+                                title={`Mapped template: ${pageTpl.template.name}`}
+                              >
+                                {dispatchFormat === 'ai_reel' ? '🎬 ' : '🎨 '}
+                                {pageTpl.template.name}
+                              </span>
+                            )}
                           </div>
                         );
                       })}
@@ -1559,56 +2049,80 @@ function AutomationsContent() {
                     </div>
 
                     {(dispatchFormat === 'ai_image' || dispatchFormat === 'ai_reel') && (() => {
-                      const imageOnlyTemplates = sigTemplates.filter((t) => t.templateType !== 'reel');
-                      const availableTemplates = dispatchFormat === 'ai_reel' ? reelTemplates : (imageOnlyTemplates.length > 0 ? imageOnlyTemplates : sigTemplates);
+                      const selectedPagesList = socialPages.filter((p) => selectedPageIds.includes(p.id));
                       return (
-                      <div className="pt-2 border-t border-amber-200/60 space-y-2">
-                        <div className="flex items-center justify-between gap-3">
-                          <div className="flex-1">
-                            <label className="text-[10px] font-bold text-amber-900 block mb-1">
-                              Select Canvas {dispatchFormat === 'ai_reel' ? 'Reel Studio' : 'Image Card'} Template:
-                            </label>
-                            <select
-                              value={availableTemplates.some((t) => t.id === selectedSigTemplateId) ? selectedSigTemplateId : (availableTemplates[0]?.id || '')}
-                              onChange={(e) => setSelectedSigTemplateId(e.target.value)}
-                              className="w-full px-2.5 py-1.5 rounded-lg border border-amber-300 bg-white text-xs font-semibold text-slate-800"
-                            >
-                              {availableTemplates.map((t) => (
-                                <option key={t.id} value={t.id}>
-                                  {dispatchFormat === 'ai_reel' ? '🎬 [Reel] ' : '🖼️ [Card] '}
-                                  {t.name} ({t.canvasWidth}×{t.canvasHeight})
-                                </option>
-                              ))}
-                            </select>
-                          </div>
-                          <Link
-                            href={dispatchFormat === 'ai_reel' ? '/reel-studio' : '/image-generator'}
-                            target="_blank"
-                            className="text-[11px] font-bold text-amber-800 hover:underline shrink-0"
-                          >
-                            Edit Template &rarr;
-                          </Link>
-                        </div>
-
-                        {dispatchFormat === 'ai_reel' && (() => {
-                          const currTmpl = reelTemplates.find((t) => t.id === selectedSigTemplateId) || reelTemplates[0];
-                          const vConfig = currTmpl?.videoConfig;
-                          return (
-                            <div className="p-2.5 rounded-lg bg-amber-100/70 border border-amber-300/80 text-[11px] text-amber-950 flex flex-wrap items-center justify-between gap-2">
-                              <div className="flex items-center gap-2">
-                                <span className="font-bold">⚡ Motion: {vConfig?.effect || 'Camera Shake'}</span>
-                                <span>•</span>
-                                <span className="font-bold">⏱️ Duration: {vConfig?.durationSeconds || 15}s</span>
-                                <span>•</span>
-                                <span className="font-bold">🎵 Music: {vConfig?.musicName || 'Breaking Beat'}</span>
-                              </div>
-                              <span className="text-[10px] px-2 py-0.5 rounded-full bg-amber-200 text-amber-900 font-bold">
-                                Auto-Published as Reel
+                        <div className="pt-2.5 border-t border-amber-200/60 space-y-2.5">
+                          <div className="flex items-center justify-between gap-2 flex-wrap">
+                            <div>
+                              <span className="text-[11px] font-extrabold text-amber-950 flex items-center gap-1.5">
+                                <span>
+                                  {dispatchFormat === 'ai_reel' ? '🎬' : '🖼️'} Auto-Mapped Page Templates
+                                </span>
+                                <span className="px-1.5 py-0.5 rounded-full bg-amber-100 text-amber-900 text-[9px] font-extrabold border border-amber-200">
+                                  {selectedPagesList.length} Page{selectedPagesList.length === 1 ? '' : 's'}
+                                </span>
                               </span>
+                              <p className="text-[10px] text-amber-900/75">
+                                Har selected page apni mapped template automatically pick karega — har page par alag template card/reel banegi.
+                              </p>
                             </div>
-                          );
-                        })()}
-                      </div>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                handleJumpToMappingSection(
+                                  dispatchFormat === 'ai_reel' ? 'ai_reel' : 'ai_image'
+                                )
+                              }
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white border border-amber-300 hover:bg-amber-50 text-[10px] font-bold text-amber-900 shadow-2xs cursor-pointer shrink-0"
+                            >
+                              <Sliders className="w-3 h-3" />
+                              <span>Edit Page Mapping</span>
+                            </button>
+                          </div>
+
+                          {selectedPagesList.length === 0 ? (
+                            <div className="p-3 rounded-xl bg-white/80 border border-dashed border-amber-300 text-[11px] text-amber-900/80 font-medium text-center">
+                              Step 2 me pages select karein — har page ki mapped template yahan automatically dikh jayegi.
+                            </div>
+                          ) : (
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 max-h-40 overflow-y-auto pr-1">
+                              {selectedPagesList.map((pg) => {
+                                const resolved = resolveMappedTemplateForPage(
+                                  pg,
+                                  dispatchFormat === 'ai_reel' ? 'ai_reel' : 'ai_image'
+                                );
+                                const tpl = resolved.template;
+                                return (
+                                  <div
+                                    key={pg.id}
+                                    className="px-2.5 py-2 rounded-xl bg-white border border-amber-200/80 flex items-center justify-between gap-2 shadow-2xs"
+                                  >
+                                    <div className="flex items-center gap-1.5 min-w-0">
+                                      <SocialIcon platform={pg.platform} size={13} />
+                                      <span className="text-[11px] font-bold text-slate-800 truncate">
+                                        {pg.name}
+                                      </span>
+                                    </div>
+                                    <div className="flex items-center gap-1 shrink-0">
+                                      <ArrowRight className="w-3 h-3 text-amber-500" />
+                                      <span
+                                        className={`text-[10px] font-bold px-2 py-0.5 rounded-md border truncate max-w-[130px] ${
+                                          resolved.isExplicitlyMapped
+                                            ? 'bg-indigo-50 text-indigo-800 border-indigo-200'
+                                            : 'bg-slate-50 text-slate-600 border-slate-200'
+                                        }`}
+                                        title={tpl ? `${tpl.name} (${tpl.canvasWidth}×${tpl.canvasHeight})` : 'Default'}
+                                      >
+                                        {dispatchFormat === 'ai_reel' ? '🎬 ' : '🎨 '}
+                                        {tpl?.name || 'Default'}
+                                      </span>
+                                    </div>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          )}
+                        </div>
                       );
                     })()}
                   </div>
@@ -2052,30 +2566,38 @@ function AutomationsContent() {
                     </div>
 
                     {autoGenerateImage && (
-                      <div className="pt-2 border-t border-amber-200/60 flex items-center justify-between gap-3">
-                        <div className="flex-1">
-                          <label className="text-[10px] font-bold text-amber-900 block mb-1">
-                            Select Template Layout:
-                          </label>
-                          <select
-                            value={selectedSigTemplateId}
-                            onChange={(e) => setSelectedSigTemplateId(e.target.value)}
-                            className="w-full px-2.5 py-1.5 rounded-lg border border-amber-300 bg-white text-xs font-semibold text-slate-800"
+                      <div className="pt-2 border-t border-amber-200/60 space-y-2">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[10px] font-bold text-amber-900">
+                            Auto-Mapped Templates ({selectedPageIds.length} Selected):
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => handleJumpToMappingSection('ai_image')}
+                            className="text-[10px] font-bold text-amber-800 hover:underline cursor-pointer"
                           >
-                            {sigTemplates.filter((t) => t.templateType !== 'reel').map((t) => (
-                              <option key={t.id} value={t.id}>
-                                🖼️ [Card] {t.name} ({t.canvasWidth}×{t.canvasHeight})
-                              </option>
-                            ))}
-                          </select>
+                            Edit Page Mapping &rarr;
+                          </button>
                         </div>
-                        <Link
-                          href="/image-generator"
-                          target="_blank"
-                          className="text-[11px] font-bold text-amber-800 hover:underline shrink-0"
-                        >
-                          Edit Layout &rarr;
-                        </Link>
+                        <div className="flex flex-wrap gap-1.5">
+                          {pages
+                            .filter((p) => p.platform !== 'wordpress' && selectedPageIds.includes(p.id))
+                            .map((pg) => {
+                              const resolved = resolveMappedTemplateForPage(pg, 'ai_image');
+                              return (
+                                <span
+                                  key={pg.id}
+                                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-white border border-amber-200 text-[10px] font-semibold text-slate-700"
+                                >
+                                  <span className="font-bold text-slate-900">{pg.name}</span>
+                                  <span>→</span>
+                                  <span className="text-indigo-700 font-bold">
+                                    🎨 {resolved.template?.name || 'Default'}
+                                  </span>
+                                </span>
+                              );
+                            })}
+                        </div>
                       </div>
                     )}
                   </div>
