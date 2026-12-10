@@ -302,13 +302,18 @@ export async function DELETE(request: NextRequest) {
     }
 
     for (const relPath of mediaToCleanup) {
-      const diskPath = path.join(process.cwd(), 'public', relPath);
-      try {
-        if (fs.existsSync(diskPath)) {
-          fs.unlinkSync(diskPath);
+      const diskCandidates = [
+        path.join(process.cwd(), 'public', relPath),
+        path.join('/home/u941411339/domains/game.khabarmonkey.com/public_html', relPath),
+      ];
+      for (const diskPath of diskCandidates) {
+        try {
+          if (fs.existsSync(diskPath)) {
+            fs.unlinkSync(diskPath);
+          }
+        } catch (fsErr) {
+          console.warn('[API Posts DELETE] Disk media cleanup warning:', fsErr);
         }
-      } catch (fsErr) {
-        console.warn('[API Posts DELETE] Disk media cleanup warning:', fsErr);
       }
       await deleteMediaFromDb(relPath);
     }
