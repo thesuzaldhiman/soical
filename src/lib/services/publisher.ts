@@ -3,6 +3,89 @@ import path from 'path';
 import { getMediaFromDb } from '@/lib/db/mysql';
 import { getBaseUrl } from '@/lib/utils/url';
 
+/**
+ * Resolves a local `/uploads/...` or `https://.../uploads/...` media URL from local disk,
+ * Hostinger's persistent `public_html/uploads`, or MySQL `app_media_storage`.
+ * Also restores DB-backed files onto `public/uploads` so external crawlers (e.g. Instagram) get HTTP 200.
+ */
+async function resolveLocalOrDbMediaBuffer(
+  mediaUrl: string,
+  defaultMime = 'application/octet-stream'
+): Promise<{ buffer: Buffer; mimeType: string; ext: string } | null> {
+  if (!mediaUrl || mediaUrl.startsWith('data:')) return null;
+
+  const isUploadsUrl = mediaUrl.includes('/uploads/');
+  const isRelative = !mediaUrl.startsWith('http://') && !mediaUrl.startsWith('https://');
+  if (!isUploadsUrl && !isRelative) return null;
+
+  const searchRel = isUploadsUrl
+    ? mediaUrl.substring(mediaUrl.indexOf('/uploads/')).replace(/^\/+/, '')
+    : mediaUrl.replace(/^\/+/, '');
+  const subPathAfterUploads = searchRel.replace(/^uploads\/+/, '');
+  const filename = path.basename(searchRel);
+
+  const candidates = [
+    path.join(process.cwd(), 'public', searchRel),
+    path.join(process.cwd(), 'public_html', searchRel),
+    path.join(process.cwd(), '..', 'public_html', searchRel),
+    path.join('/home/u941411339/domains/game.khabarmonkey.com/public_html', searchRel),
+    path.join(process.cwd(), 'public', 'uploads', filename),
+    path.join('/home/u941411339/domains/game.khabarmonkey.com/public_html/uploads', filename),
+  ];
+
+  const inferMeta = (filePathOrMime: string) => {
+    const lower = filePathOrMime.toLowerCase();
+    if (lower.includes('png')) return { ext: 'png', mimeType: 'image/png' };
+    if (lower.includes('webp')) return { ext: 'webp', mimeType: 'image/webp' };
+    if (lower.includes('gif')) return { ext: 'gif', mimeType: 'image/gif' };
+    if (lower.includes('mp4')) return { ext: 'mp4', mimeType: 'video/mp4' };
+    if (lower.includes('webm')) return { ext: 'webm', mimeType: 'video/webm' };
+    if (lower.includes('mov') || lower.includes('quicktime')) return { ext: 'mov', mimeType: 'video/quicktime' };
+    if (lower.includes('jpg') || lower.includes('jpeg')) return { ext: 'jpg', mimeType: 'image/jpeg' };
+    const fallbackExt = path.extname(filename).replace('.', '') || (defaultMime.includes('video') ? 'mp4' : 'jpg');
+    return { ext: fallbackExt, mimeType: defaultMime };
+  };
+
+  for (const cand of candidates) {
+    try {
+      if (fs.existsSync(cand) && fs.statSync(cand).isFile()) {
+        const buffer = fs.readFileSync(cand);
+        const meta = inferMeta(cand);
+        // Ensure public/uploads also has a copy for external HTTP fetches (e.g. Instagram)
+        if (isUploadsUrl) {
+          const publicCopy = path.join(process.cwd(), 'public', searchRel);
+          if (cand !== publicCopy && !fs.existsSync(publicCopy)) {
+            try {
+              fs.mkdirSync(path.dirname(publicCopy), { recursive: true });
+              fs.writeFileSync(publicCopy, buffer);
+            } catch {}
+          }
+        }
+        return { buffer, ...meta };
+      }
+    } catch {}
+  }
+
+  const dbMedia =
+    (await getMediaFromDb(searchRel)) ||
+    (await getMediaFromDb(subPathAfterUploads)) ||
+    (await getMediaFromDb(filename));
+
+  if (dbMedia && dbMedia.data) {
+    const meta = inferMeta(dbMedia.mimeType || filename);
+    if (isUploadsUrl) {
+      try {
+        const publicCopy = path.join(process.cwd(), 'public', searchRel);
+        fs.mkdirSync(path.dirname(publicCopy), { recursive: true });
+        fs.writeFileSync(publicCopy, dbMedia.data);
+      } catch {}
+    }
+    return { buffer: dbMedia.data, mimeType: dbMedia.mimeType || meta.mimeType, ext: meta.ext };
+  }
+
+  return null;
+}
+
 export interface PublishTarget {
   id: string;
   platform: string;
@@ -382,34 +465,16 @@ export async function dispatchToTargets(options: DispatchOptions): Promise<Targe
                   fbResData = await fbRes.json();
                 }
               } else {
-                // Check if local file in public directory (e.g. /uploads/...) or MySQL DB
-                const cleanRelPath = mediaUrl.replace(/^\/+/, '');
-                const localFilePath = path.join(process.cwd(), 'public', cleanRelPath);
+                // Check local disk (public/uploads, public_html/uploads) & MySQL DB even for https://.../uploads/... URLs
+                const resolvedVideo = await resolveLocalOrDbMediaBuffer(mediaUrl, 'video/mp4');
+                let videoBuffer: Buffer | null = resolvedVideo?.buffer || null;
+                let videoMime = resolvedVideo?.mimeType || 'video/mp4';
+                let videoExt = resolvedVideo?.ext || 'mp4';
 
-                let videoBuffer: Buffer | null = null;
-                let videoMime = 'video/mp4';
-                let videoExt = 'mp4';
-
-                if (!mediaUrl.startsWith('http://') && !mediaUrl.startsWith('https://')) {
-                  if (fs.existsSync(localFilePath)) {
-                    videoBuffer = fs.readFileSync(localFilePath);
-                    videoExt = path.extname(localFilePath).replace('.', '') || 'mp4';
-                    videoMime = `video/${videoExt}`;
-                  } else {
-                    const filename = path.basename(cleanRelPath);
-                    const dbMedia = (await getMediaFromDb(cleanRelPath)) || (await getMediaFromDb(filename));
-                    if (dbMedia) {
-                      videoBuffer = dbMedia.data;
-                      videoMime = dbMedia.mimeType || 'video/mp4';
-                      videoExt = videoMime.split('/')[1] || 'mp4';
-                    }
-                  }
-                }
-
-                if (videoBuffer) {
-                  const blob = new Blob([new Uint8Array(videoBuffer)], { type: videoMime });
+                const uploadVideoBufferToFb = async (buf: Buffer, mime: string, ext: string) => {
+                  const blob = new Blob([new Uint8Array(buf)], { type: mime });
                   const form = new FormData();
-                  form.append('source', blob, `video_${Date.now()}.${videoExt}`);
+                  form.append('source', blob, `video_${Date.now()}.${ext}`);
                   if (message) form.append('description', message);
                   form.append('access_token', accessToken);
 
@@ -417,9 +482,13 @@ export async function dispatchToTargets(options: DispatchOptions): Promise<Targe
                     method: 'POST',
                     body: form,
                   });
-                  fbResData = await fbRes.json();
+                  return fbRes.json();
+                };
+
+                if (videoBuffer) {
+                  fbResData = await uploadVideoBufferToFb(videoBuffer, videoMime, videoExt);
                 } else {
-                  // Ensure absolute URL if relative path
+                  const cleanRelPath = mediaUrl.replace(/^\/+/, '');
                   const absoluteUrl = mediaUrl.startsWith('http://') || mediaUrl.startsWith('https://')
                     ? mediaUrl
                     : `${getBaseUrl()}/${cleanRelPath}`;
@@ -435,6 +504,21 @@ export async function dispatchToTargets(options: DispatchOptions): Promise<Targe
                     body: formData.toString(),
                   });
                   fbResData = await fbRes.json();
+
+                  // Fallback: if Meta failed to crawl file_url, download in Node.js and upload binary directly
+                  if (fbResData?.error && /fetch|url|download/i.test(fbResData.error.message || '')) {
+                    try {
+                      const dlRes = await fetch(absoluteUrl, { signal: AbortSignal.timeout(30000) });
+                      if (dlRes.ok) {
+                        const ab = await dlRes.arrayBuffer();
+                        videoBuffer = Buffer.from(ab);
+                        videoMime = dlRes.headers.get('content-type') || 'video/mp4';
+                        fbResData = await uploadVideoBufferToFb(videoBuffer, videoMime, 'mp4');
+                      }
+                    } catch (dlErr) {
+                      console.warn('[publisher] Node.js video fallback download failed:', dlErr);
+                    }
+                  }
                 }
               }
             } else {
@@ -899,24 +983,18 @@ export async function dispatchToTargets(options: DispatchOptions): Promise<Targe
               mimeType = match[1];
               videoBuffer = Buffer.from(match[2], 'base64');
             }
-          } else if (mediaUrl.startsWith('/uploads/')) {
-            const localPath = path.join(process.cwd(), 'public', mediaUrl.replace(/^\//, ''));
-            if (fs.existsSync(localPath)) {
-              videoBuffer = fs.readFileSync(localPath);
-            } else {
-              const { getMediaFromDb } = await import('@/lib/db/mysql');
-              const dbMedia = await getMediaFromDb(mediaUrl);
-              if (dbMedia) {
-                videoBuffer = dbMedia.data;
-                mimeType = dbMedia.mimeType;
+          } else {
+            const resolvedYt = await resolveLocalOrDbMediaBuffer(mediaUrl, 'video/mp4');
+            if (resolvedYt) {
+              videoBuffer = resolvedYt.buffer;
+              mimeType = resolvedYt.mimeType;
+            } else if (mediaUrl.startsWith('http://') || mediaUrl.startsWith('https://')) {
+              const fetchRes = await fetch(mediaUrl, { signal: AbortSignal.timeout(30000) });
+              if (fetchRes.ok) {
+                const arr = await fetchRes.arrayBuffer();
+                videoBuffer = Buffer.from(arr);
+                mimeType = fetchRes.headers.get('content-type') || 'video/mp4';
               }
-            }
-          } else if (mediaUrl.startsWith('http://') || mediaUrl.startsWith('https://')) {
-            const fetchRes = await fetch(mediaUrl);
-            if (fetchRes.ok) {
-              const arr = await fetchRes.arrayBuffer();
-              videoBuffer = Buffer.from(arr);
-              mimeType = fetchRes.headers.get('content-type') || 'video/mp4';
             }
           }
 
@@ -1114,68 +1192,80 @@ export async function dispatchToTargets(options: DispatchOptions): Promise<Targe
               continue;
             }
 
+            // Ensure DB/persistent-backed /uploads/ file is warmed onto public/uploads before Meta crawls it
+            await resolveLocalOrDbMediaBuffer(mediaUrl, 'video/mp4').catch(() => null);
             const publicVideoUrl = await ensurePublicMediaUrl(mediaUrl, true);
 
-            // Step 1: Create Reel Container
-            const createRes = await fetch(
-              `https://graph.facebook.com/v19.0/${encodeURIComponent(igUserId)}/media`,
-              {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-                body: new URLSearchParams({
-                  media_type: 'REELS',
-                  video_url: publicVideoUrl,
-                  caption: captionText,
-                  access_token: accessToken,
-                }),
-              }
-            );
-            const createData = await createRes.json();
-
-            if (createData.error || !createData.id) {
-              const errMsg = createData.error?.message || 'Failed creating Instagram Reel container';
-              results.push({
-                pageId: target.id,
-                pageName: target.name,
-                platform: 'instagram',
-                status: 'failed',
-                error: errMsg,
-                timestamp,
-              });
-              continue;
-            }
-
-            const creationId = createData.id;
-
-            // Step 2: Poll container status until FINISHED
-            let isReady = false;
-            let attempts = 0;
-            const maxAttempts = 25; // ~50s
-
-            while (!isReady && attempts < maxAttempts) {
-              attempts++;
-              await new Promise((res) => setTimeout(res, 2000));
-
-              try {
-                const statusRes = await fetch(
-                  `https://graph.facebook.com/v19.0/${creationId}?fields=status_code,status&access_token=${encodeURIComponent(
-                    accessToken
-                  )}`
-                );
-                const statusData = await statusRes.json();
-
-                if (statusData.status_code === 'FINISHED') {
-                  isReady = true;
-                  break;
-                } else if (statusData.status_code === 'ERROR') {
-                  throw new Error(
-                    `Instagram processing error: ${statusData.status || 'Encoding failed'}`
-                  );
-                } else if (statusData.status_code === 'EXPIRED') {
-                  throw new Error('Instagram container expired.');
+            const createAndPollIgReel = async (): Promise<string> => {
+              const createRes = await fetch(
+                `https://graph.facebook.com/v19.0/${encodeURIComponent(igUserId)}/media`,
+                {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+                  body: new URLSearchParams({
+                    media_type: 'REELS',
+                    video_url: publicVideoUrl,
+                    caption: captionText,
+                    access_token: accessToken,
+                  }),
                 }
-              } catch (pollErr: any) {
-                if (pollErr.message?.includes('Instagram processing error')) throw pollErr;
+              );
+              const createData = await createRes.json();
+
+              if (createData.error || !createData.id) {
+                throw new Error(createData.error?.message || 'Failed creating Instagram Reel container');
+              }
+
+              const cId = createData.id;
+              let isReady = false;
+              let attempts = 0;
+              const maxAttempts = 25; // ~50s
+
+              while (!isReady && attempts < maxAttempts) {
+                attempts++;
+                await new Promise((res) => setTimeout(res, 2000));
+
+                try {
+                  const statusRes = await fetch(
+                    `https://graph.facebook.com/v19.0/${cId}?fields=status_code,status&access_token=${encodeURIComponent(
+                      accessToken
+                    )}`
+                  );
+                  const statusData = await statusRes.json();
+
+                  if (statusData.status_code === 'FINISHED') {
+                    isReady = true;
+                    break;
+                  } else if (statusData.status_code === 'ERROR') {
+                    throw new Error(
+                      `Instagram processing error: ${statusData.status || 'Encoding failed'}`
+                    );
+                  } else if (statusData.status_code === 'EXPIRED') {
+                    throw new Error('Instagram container expired.');
+                  }
+                } catch (pollErr: any) {
+                  if (
+                    pollErr.message?.includes('Instagram processing error') ||
+                    pollErr.message?.includes('Instagram container expired')
+                  ) {
+                    throw pollErr;
+                  }
+                }
+              }
+
+              return cId;
+            };
+
+            let creationId = '';
+            try {
+              creationId = await createAndPollIgReel();
+            } catch (igErr: any) {
+              // Retry once on transient Meta media download error 2207076
+              if (String(igErr?.message || '').includes('2207076')) {
+                await new Promise((res) => setTimeout(res, 3000));
+                creationId = await createAndPollIgReel();
+              } else {
+                throw igErr;
               }
             }
 

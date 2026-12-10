@@ -62,12 +62,15 @@ export async function GET(
     const cleanRelPath = path.normalize(rawPath).replace(/^(\.\.(\/|\\|$))+/, '');
     const filename = path.basename(cleanRelPath);
 
-    // Candidates on disk
+    // Candidates on disk (including Hostinger persistent public_html/uploads)
     const diskCandidates = [
       path.join(process.cwd(), 'public', 'uploads', cleanRelPath),
       path.join(process.cwd(), 'public_html', 'uploads', cleanRelPath),
+      path.join(process.cwd(), '..', 'public_html', 'uploads', cleanRelPath),
+      path.join('/home/u941411339/domains/game.khabarmonkey.com/public_html/uploads', cleanRelPath),
       path.join(process.cwd(), 'uploads', cleanRelPath),
       path.join(process.cwd(), 'public', 'uploads', filename),
+      path.join('/home/u941411339/domains/game.khabarmonkey.com/public_html/uploads', filename),
     ];
 
     let foundPath: string | null = null;

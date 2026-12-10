@@ -2572,9 +2572,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
       return isSuccess;
     } catch (err) {
+      const errMsg = err instanceof Error ? err.message : 'Network/API error during dispatch';
       console.error('[Scheduled Post Dispatcher] Network/API error:', err);
       setPosts((prev) =>
-        prev.map((p) => (p.id === postId ? { ...p, status: 'failed' } : p))
+        prev.map((p) => (p.id === postId ? { ...p, status: 'failed', errorMessage: errMsg } : p))
       );
       return false;
     } finally {

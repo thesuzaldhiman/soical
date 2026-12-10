@@ -319,13 +319,50 @@ async function handleProcessQueue(request: NextRequest) {
             }
           }
 
-          posts[i] = {
-            ...post,
-            status: isSuccess ? 'published' : 'failed',
-            publishedAt: isSuccess ? nowIso : undefined,
-            results: results.length > 0 ? results : post.results,
-            updatedAt: nowIso,
-          };
+          const combinedErr = results
+            .filter((r) => r.status === 'failed' && r.error)
+            .map((r) => `${r.pageName || r.platform}: ${r.error}`)
+            .join(' | ');
+
+          const isPermanentErr = (msg: string) =>
+            /expired|reconnect|permission|pages_manage_posts|youtube supports video|duplicate skipped|invalid.*token|not authorized/i.test(
+              msg
+            );
+
+          const autoRetryEnabled = settings?.autoRetryEnabled !== false;
+          const autoRetryMax = Math.max(0, Number(settings?.autoRetryMax ?? 3));
+          const autoRetryIntervalMin = Math.max(1, Number(settings?.autoRetryIntervalMin ?? 15));
+          const currentRetries = Number(post.retryCount || 0);
+          const allErrorsPermanent =
+            results.length > 0 &&
+            results.every((r) => r.status !== 'failed' || isPermanentErr(r.error || ''));
+
+          const shouldAutoRetry =
+            !isSuccess && autoRetryEnabled && currentRetries < autoRetryMax && !allErrorsPermanent;
+
+          if (shouldAutoRetry) {
+            const nextRetryIso = new Date(Date.now() + autoRetryIntervalMin * 60 * 1000).toISOString();
+            posts[i] = {
+              ...post,
+              status: 'scheduled',
+              scheduledAt: nextRetryIso,
+              retryCount: currentRetries + 1,
+              errorMessage: combinedErr
+                ? `Auto-retry ${currentRetries + 1}/${autoRetryMax} scheduled: ${combinedErr}`
+                : `Auto-retry ${currentRetries + 1}/${autoRetryMax} scheduled`,
+              results: results.length > 0 ? results : post.results,
+              updatedAt: nowIso,
+            };
+          } else {
+            posts[i] = {
+              ...post,
+              status: isSuccess ? 'published' : 'failed',
+              publishedAt: isSuccess ? nowIso : undefined,
+              errorMessage: !isSuccess ? combinedErr || 'Publishing failed across all targets' : undefined,
+              results: results.length > 0 ? results : post.results,
+              updatedAt: nowIso,
+            };
+          }
 
           if (isSuccess) {
             // Update pageLastPublishedMs for each target page so subsequent posts in this loop are throttled!
@@ -400,12 +437,30 @@ async function handleProcessQueue(request: NextRequest) {
             success: isSuccess,
           });
         } catch (postErr) {
+          const errStr = postErr instanceof Error ? postErr.message : String(postErr);
           console.error(`[Server Cron Queue] Error dispatching post ${post.id}:`, postErr);
-          posts[i] = {
-            ...post,
-            status: 'failed',
-            updatedAt: new Date().toISOString(),
-          };
+          const autoRetryEnabled = settings?.autoRetryEnabled !== false;
+          const autoRetryMax = Math.max(0, Number(settings?.autoRetryMax ?? 3));
+          const autoRetryIntervalMin = Math.max(1, Number(settings?.autoRetryIntervalMin ?? 15));
+          const currentRetries = Number(post.retryCount || 0);
+
+          if (autoRetryEnabled && currentRetries < autoRetryMax) {
+            posts[i] = {
+              ...post,
+              status: 'scheduled',
+              scheduledAt: new Date(Date.now() + autoRetryIntervalMin * 60 * 1000).toISOString(),
+              retryCount: currentRetries + 1,
+              errorMessage: `Auto-retry ${currentRetries + 1}/${autoRetryMax} after error: ${errStr}`,
+              updatedAt: new Date().toISOString(),
+            };
+          } else {
+            posts[i] = {
+              ...post,
+              status: 'failed',
+              errorMessage: errStr || 'Unexpected error during queue dispatch',
+              updatedAt: new Date().toISOString(),
+            };
+          }
           userModified = true;
         }
       }
