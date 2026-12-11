@@ -3,6 +3,7 @@ import { getDbPool, initDbTables } from '@/lib/db/mysql';
 import { dispatchToTargets, formatWordPressContentWithImage, PublishTarget } from '@/lib/services/publisher';
 import { INITIAL_CATEGORIES, INITIAL_PAGES, DEMO_PAGES, DEMO_CATEGORIES } from '@/lib/state/mock-data';
 import { PageCategory, Post, SocialPage } from '@/types';
+import { getBaseUrl, OAuthTokenPayload, verifyOAuthPayload } from '@/lib/mcp-oauth';
 import fs from 'fs';
 import path from 'path';
 
@@ -11,19 +12,48 @@ const EXPECTED_SECRET = process.env.MCP_SECRET_KEY || 'sap_mcp_live_secret_99x8a
 // Fallback local storage file for development / offline cache
 const LOCAL_STORE_FILE = path.join(process.cwd(), 'src', 'lib', 'data', 'mcp-posts-cache.json');
 
-function verifySecret(request: NextRequest): boolean {
+function authenticateMcpRequest(request: NextRequest): { ok: boolean; email?: string } {
   const searchParams = request.nextUrl.searchParams;
-  const provided =
+  const authHeader = request.headers.get('authorization');
+  const bearerToken = authHeader?.replace(/^Bearer\s+/i, '').trim();
+
+  // 1. Check OAuth 2.0 Bearer access token
+  if (bearerToken) {
+    const oauthPayload = verifyOAuthPayload<OAuthTokenPayload>(bearerToken);
+    if (oauthPayload && oauthPayload.type === 'access_token' && oauthPayload.email) {
+      return { ok: true, email: oauthPayload.email };
+    }
+  }
+
+  // 2. Check static MCP secret (header, bearer, or query param)
+  const providedSecret =
     searchParams.get('secret') ||
     searchParams.get('key') ||
     request.headers.get('x-mcp-secret') ||
-    request.headers.get('authorization')?.replace(/^Bearer\s+/i, '');
+    bearerToken;
 
-  if (process.env.NODE_ENV !== 'production' && !provided) {
-    // In dev mode allow testing without secret if not provided
-    return true;
+  if (providedSecret === EXPECTED_SECRET) {
+    return { ok: true };
   }
-  return provided === EXPECTED_SECRET;
+
+  if (process.env.NODE_ENV !== 'production' && !providedSecret) {
+    return { ok: true };
+  }
+
+  return { ok: false };
+}
+
+function unauthorizedMcpResponse(request: NextRequest) {
+  const baseUrl = getBaseUrl(request);
+  return NextResponse.json(
+    { success: false, error: 'Unauthorized. Valid OAuth Bearer token or MCP secret required.' },
+    {
+      status: 401,
+      headers: {
+        'WWW-Authenticate': `Bearer resource_metadata="${baseUrl}/.well-known/oauth-protected-resource"`,
+      },
+    }
+  );
 }
 
 function parseJsonSafe(val: any, fallback: any) {
@@ -141,13 +171,14 @@ async function persistPosts(newPosts: Post[], email: string = 'me.sumitji@gmail.
 // GET HANDLER: Targets & Queue Discovery
 // ==========================================
 export async function GET(request: NextRequest) {
-  if (!verifySecret(request)) {
-    return NextResponse.json({ success: false, error: 'Forbidden. Invalid MCP secret.' }, { status: 403 });
+  const auth = authenticateMcpRequest(request);
+  if (!auth.ok) {
+    return unauthorizedMcpResponse(request);
   }
 
   const searchParams = request.nextUrl.searchParams;
   const action = searchParams.get('action') || 'targets';
-  const email = searchParams.get('email') || 'me.sumitji@gmail.com';
+  const email = auth.email || searchParams.get('email') || 'me.sumitji@gmail.com';
 
   const state = await getUserState(email);
 
@@ -292,15 +323,180 @@ export async function GET(request: NextRequest) {
 // POST HANDLER: Scheduling & Batch Engine
 // ==========================================
 export async function POST(request: NextRequest) {
-  if (!verifySecret(request)) {
-    return NextResponse.json({ success: false, error: 'Forbidden. Invalid MCP secret.' }, { status: 403 });
+  const auth = authenticateMcpRequest(request);
+  if (!auth.ok) {
+    return unauthorizedMcpResponse(request);
   }
 
   try {
     const body = await request.json();
+
+    // Handle standard MCP JSON-RPC 2.0 protocol (Claude, Cursor, etc.)
+    if (body && body.jsonrpc === '2.0' && typeof body.method === 'string') {
+      const { id, method, params } = body;
+      const userEmail = auth.email || params?.email || 'me.sumitji@gmail.com';
+
+      if (method === 'initialize') {
+        return NextResponse.json({
+          jsonrpc: '2.0',
+          id,
+          result: {
+            protocolVersion: '2024-11-05',
+            capabilities: { tools: {} },
+            serverInfo: { name: 'social-auto-poster-pro', version: '1.0.0' },
+          },
+        });
+      }
+
+      if (method === 'notifications/initialized') {
+        return NextResponse.json({ jsonrpc: '2.0', result: {} }, { status: 202 });
+      }
+
+      if (method === 'tools/list') {
+        return NextResponse.json({
+          jsonrpc: '2.0',
+          id,
+          result: {
+            tools: [
+              {
+                name: 'list_targets',
+                description: 'List all connected social media pages (Facebook, Instagram, Threads, Telegram, YouTube) and WordPress sites for the logged-in user.',
+                inputSchema: { type: 'object', properties: {} },
+              },
+              {
+                name: 'get_queue',
+                description: 'Get the current scheduled and published posts summary.',
+                inputSchema: { type: 'object', properties: {} },
+              },
+              {
+                name: 'schedule_post',
+                description: 'Schedule or immediately publish a post to connected pages.',
+                inputSchema: {
+                  type: 'object',
+                  properties: {
+                    message: { type: 'string', description: 'Post caption / text' },
+                    mediaUrl: { type: 'string', description: 'Optional image or video URL' },
+                    postType: { type: 'string', enum: ['text', 'image', 'video', 'link'], description: 'Type of post' },
+                    targetPageIds: { type: 'array', items: { type: 'string' }, description: 'Optional list of page IDs; defaults to all active pages' },
+                    publishNow: { type: 'boolean', description: 'Set true to publish immediately instead of scheduling' },
+                  },
+                  required: ['message'],
+                },
+              },
+            ],
+          },
+        });
+      }
+
+      if (method === 'tools/call') {
+        const toolName = params?.name;
+        const args = params?.arguments || {};
+        const state = await getUserState(userEmail);
+
+        if (toolName === 'list_targets') {
+          const targets = state.pages.map((p) => ({
+            id: p.id,
+            name: p.name,
+            platform: p.platform,
+            isActive: p.isActive,
+          }));
+          return NextResponse.json({
+            jsonrpc: '2.0',
+            id,
+            result: { content: [{ type: 'text', text: JSON.stringify({ email: userEmail, count: targets.length, targets }, null, 2) }] },
+          });
+        }
+
+        if (toolName === 'get_queue') {
+          const scheduled = state.posts.filter((p) => p.status === 'scheduled');
+          const published = state.posts.filter((p) => p.status === 'published');
+          return NextResponse.json({
+            jsonrpc: '2.0',
+            id,
+            result: {
+              content: [
+                {
+                  type: 'text',
+                  text: JSON.stringify({
+                    email: userEmail,
+                    scheduledCount: scheduled.length,
+                    publishedCount: published.length,
+                    upcoming: scheduled.slice(0, 10).map((p) => ({
+                      id: p.id,
+                      message: p.message?.slice(0, 120),
+                      scheduledAt: p.scheduledAt,
+                    })),
+                  }, null, 2),
+                },
+              ],
+            },
+          });
+        }
+
+        if (toolName === 'schedule_post') {
+          const targetIds = Array.isArray(args.targetPageIds) && args.targetPageIds.length > 0
+            ? args.targetPageIds
+            : state.pages.filter((p) => p.isActive).map((p) => p.id);
+
+          const newPost: Post = {
+            id: `post_mcp_${Date.now()}`,
+            workspaceId: 'ws_default',
+            postType: args.postType || (args.mediaUrl ? 'image' : 'text'),
+            message: args.message || '',
+            mediaUrl: args.mediaUrl || undefined,
+            pageIds: targetIds,
+            status: args.publishNow ? 'published' : 'scheduled',
+            scheduledAt: new Date(Date.now() + 15 * 60000).toISOString(),
+            createdAt: new Date().toISOString(),
+            updatedAt: new Date().toISOString(),
+            results: [],
+          };
+
+          if (args.publishNow && targetIds.length > 0) {
+            const targets: PublishTarget[] = state.pages
+              .filter((p) => targetIds.includes(p.id))
+              .map((p) => ({
+                id: p.id,
+                pageId: p.pageId || p.id,
+                platform: p.platform,
+                accessToken: p.accessToken || '',
+                name: p.name,
+              }));
+            newPost.results = (await dispatchToTargets({
+              message: newPost.message,
+              postType: newPost.postType,
+              mediaUrl: newPost.mediaUrl,
+              targets,
+            })) as any;
+          }
+
+          await persistPosts([newPost], userEmail);
+          return NextResponse.json({
+            jsonrpc: '2.0',
+            id,
+            result: {
+              content: [{ type: 'text', text: JSON.stringify({ success: true, post: newPost }, null, 2) }],
+            },
+          });
+        }
+
+        return NextResponse.json({
+          jsonrpc: '2.0',
+          id,
+          error: { code: -32601, message: `Unknown tool: ${toolName}` },
+        });
+      }
+
+      return NextResponse.json({
+        jsonrpc: '2.0',
+        id,
+        error: { code: -32601, message: `Method not found: ${method}` },
+      });
+    }
+
     const {
       action = 'schedule',
-      email = 'me.sumitji@gmail.com',
+      email = auth.email || 'me.sumitji@gmail.com',
       // Target Selection Options
       targetMode = 'all', // 'wordpress_only' | 'social_only' | 'all'
       targetPageIds = [],
